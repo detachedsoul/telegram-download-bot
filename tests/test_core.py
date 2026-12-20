@@ -68,5 +68,38 @@ class NamingTests(unittest.TestCase):
     def test_non_file_message(self):
         self.assertIsNone(message_item(SimpleNamespace(file=None)))
 
+class EditHelpersTests(unittest.TestCase):
+    def test_quoted_space_replacement(self):
+        from app.core import replacement_args
+        self.assertEqual(replacement_args('"_" | " "'), ('_', ' '))
+
+    def test_quoted_prefix_preserves_trailing_space(self):
+        from app.core import replacement_args
+        self.assertEqual(replacement_args('"naruto_episode_" | "naruto episode "'), ('naruto_episode_', 'naruto episode '))
+
+    def test_empty_replacement_and_literal_pipe(self):
+        from app.core import replacement_args
+        self.assertEqual(replacement_args('"|" | ""'), ('|', ''))
+
+    def test_legacy_unquoted_replacement(self):
+        from app.core import replacement_args
+        self.assertEqual(replacement_args('Old Course | New Course'), ('Old Course', 'New Course'))
+
+    def test_invalid_replacement(self):
+        from app.core import replacement_args
+        for value in ('no delimiter', '"" | "x"', '"x" | 3', '"x" | "y" unexpected'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                replacement_args(value)
+
+    def test_selection_ranges_and_duplicates(self):
+        from app.core import parse_selection
+        self.assertEqual(parse_selection('1-3,3,5 7-8', 10), {1,2,3,5,7,8})
+
+    def test_invalid_selection(self):
+        from app.core import parse_selection
+        for value in ('', '0', '3-1', '11', '1-100000000', 'a', '1.5'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_selection(value, 10)
+
 if __name__ == '__main__':
     unittest.main()

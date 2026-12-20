@@ -94,3 +94,45 @@ def message_item(message) -> Item | None:
     original = file.name or f"media_{message.id}{ext}"
     date = message.date or datetime.now(timezone.utc)
     return Item(message.id, original, int(file.size or 0), date.isoformat(), telegram_media_key(message))
+
+
+def parse_selection(text: str, count: int) -> set[int]:
+    """1-based comma/space-separated item numbers and inclusive ranges."""
+    if not text.strip():
+        raise ValueError("Use /select 1-10,13,16-20 or /select all.")
+    selected = set()
+    for token in re.split(r"[\s,]+", text.strip()):
+        if not re.fullmatch(r"[0-9]+(?:-[0-9]+)?", token):
+            raise ValueError("Select numbers/ranges such as /select 1-10,13,16-20.")
+        bounds = token.split('-')
+        first, last = int(bounds[0]), int(bounds[-1])
+        if not 1 <= first <= last <= count:
+            raise ValueError(f"Selection must be within 1–{count}, earliest number first.")
+        selected.update(range(first, last+1))
+    return selected
+
+
+def replacement_args(text: str) -> tuple[str, str]:
+    """JSON string pairs allow exact spaces, empty replacements and literal |."""
+    import json
+    stripped = text.strip()
+    if stripped.startswith('"'):
+        try:
+            decoder = json.JSONDecoder()
+            old, offset = decoder.raw_decode(stripped)
+            tail = stripped[offset:].lstrip()
+            if not tail.startswith('|'):
+                raise ValueError()
+            new, end = decoder.raw_decode(tail[1:].lstrip())
+            if tail[1:].lstrip()[end:].strip() or not isinstance(old, str) or not isinstance(new, str):
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise ValueError('Use quoted strings, e.g. /replace "_" | " " or /prefix "naruto_episode_" | "naruto episode ".')
+    else:
+        old, sep, new = text.partition('|')
+        if not sep:
+            raise ValueError('Separate old and new text with |. To insert a space use /replace "_" | " ".')
+        old, new = old.strip(), new.strip()
+    if not old:
+        raise ValueError("Text to replace cannot be empty.")
+    return old, new

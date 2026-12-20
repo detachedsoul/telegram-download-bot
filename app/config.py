@@ -17,7 +17,7 @@ class Config:
     lan_host: str = "0.0.0.0"
     lan_port: int = 8765
     lan_base_url: str = ""
-    lan_link_minutes: int = 15
+    lan_link_minutes: int = 0
     lan_max_zip_bytes: int = 3900 * 1024**2
 
     @classmethod
@@ -40,10 +40,10 @@ class Config:
                    int(os.getenv("MAX_SCAN_MESSAGES", "100000")),
                    int(os.getenv("KEEP_HOURS", "24")),
                    os.getenv("LAN_HOST", "0.0.0.0"), int(os.getenv("LAN_PORT", "8765")),
-                   os.getenv("LAN_BASE_URL", "").strip(), int(os.getenv("LAN_LINK_MINUTES", "15")),
+                   os.getenv("LAN_BASE_URL", "").strip(), int(os.getenv("LAN_LINK_MINUTES", "0")),
                    int(os.getenv("LAN_MAX_ZIP_MB", "3900")) * 1024**2)
         if min(config.max_batch_bytes, config.max_file_bytes, config.max_files, config.max_scan_messages, config.keep_hours) <= 0:
             raise SystemExit("All safety limits and KEEP_HOURS must be positive integers.")
-        if not 1 <= config.lan_port <= 65535 or min(config.lan_link_minutes, config.lan_max_zip_bytes) <= 0:
-            raise SystemExit("LAN_PORT must be 1–65535 and LAN limits must be positive.")
+        if not 1 <= config.lan_port <= 65535 or (config.lan_link_minutes < 0 or config.lan_max_zip_bytes <= 0):
+            raise SystemExit("LAN_PORT must be 1–65535; LAN_LINK_MINUTES must be >=0 (0=never), ZIP cap positive.")
         return config

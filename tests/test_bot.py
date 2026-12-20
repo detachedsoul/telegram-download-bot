@@ -597,29 +597,143 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.app.state['zip'])
         self.assertIn('Wi-Fi mode delivers one ZIP', self.app.bot.send_message.call_args.args[1])
 
-    async def test_cancel_revokes_pending_wifi_link(self):
+    async def test_revokelinks_revokes_saved_wifi_link(self):
         from app.streaming import Member
         self.app.lan.ready = True
         self.app.lan.issue([Member(self.app.items()[0], 'one.pdf')], 'batch.zip', -100123, 0, self.app.owner)
-        await self.app.command(self.event('/cancel'))
+        await self.app.command(self.event('/revokelinks'))
         self.assertEqual(self.app.lan.waiting, 0)
-        self.assertIn('revoked', self.app.bot.send_message.call_args.args[1])
+        self.assertIn('Revoked', self.app.bot.send_message.call_args.args[1])
 
-    async def test_setting_change_invalidates_wifi_link(self):
+    async def test_setting_change_keeps_wifi_link_snapshot(self):
         from app.streaming import Member
         self.app.lan.ready = True
         self.app.lan.issue([Member(self.app.items()[0], 'one.pdf')], 'batch.zip', -100123, 0, self.app.owner)
         await self.app.command(self.event('/batchsize 1'))
-        self.assertEqual(self.app.lan.waiting, 0)
+        self.assertEqual(self.app.lan.waiting, 1)
 
-    async def test_stale_wifi_job_cannot_start(self):
+    async def test_old_revision_wifi_snapshot_can_start(self):
         from app.streaming import Member
         self.app.state['delivery'] = 'wifi'
         self.app.lan.ready = True
         job = self.app.lan.issue([Member(self.app.items()[0], 'one.pdf')], 'batch.zip', -100123, 999, self.app.owner)
-        with self.assertRaisesRegex(ValueError, 'Batch/settings changed'):
-            await self.app.lan_start(job)
-        self.assertFalse(self.app.busy())
+        await self.app.lan_start(job)
+        self.assertIs(self.app.task, asyncio.current_task())
+        self.app.task = None
+
+    async def test_prefix_rename_preserves_episode_digits_suffix_and_extension(self):
+        self.app.state['items'] = [Item(1, 'naruto_episode_10_1080p.mkv', 3, '2026-12-11').to_dict(),
+                                   Item(2, 'naruto_episode_011_[sub].mkv', 3, '2026-12-11').to_dict()]
+        self.app.state['pattern'] = '{stem}{ext}'
+        await self.app.command(self.event('/prefix "naruto_episode_" | "naruto episode "'))
+        self.assertEqual(self.app.plan(), ['naruto episode 10_1080p.mkv', 'naruto episode 011_[sub].mkv'])
+
+    async def test_prefix_only_matches_start(self):
+        self.app.state['items'][0]['original'] = 'bonus_naruto_episode_10.mp4'
+        self.app.state['pattern'] = '{stem}{ext}'
+        await self.app.command(self.event('/prefix "naruto_episode_" | "naruto episode "'))
+        self.assertEqual(self.app.plan()[0], 'bonus_naruto_episode_10.mp4')
+
+    async def test_replace_underscore_with_space_preserves_other_characters(self):
+        self.app.state['items'][0]['original'] = 'naruto_episode_10-[1080p].mkv'
+        self.app.state['pattern'] = '{stem}{ext}'
+        await self.app.command(self.event('/replace "_" | " "'))
+        self.assertEqual(self.app.plan()[0], 'naruto episode 10-[1080p].mkv')
+
+    async def test_bulk_replacement_does_not_edit_file_extension(self):
+        self.app.state['items'][0]['original'] = 'pdf_lesson.pdf'
+        self.app.state['pattern'] = '{stem}{ext}'
+        await self.app.command(self.event('/replace "pdf" | "notes"'))
+        self.assertEqual(self.app.plan()[0], 'notes_lesson.pdf')
+
+    async def test_bulk_edits_only_selected_files(self):
+        self.app.state['pattern'] = '{stem}{ext}'
+        await self.app.command(self.event('/select 2'))
+        await self.app.command(self.event('/prefix "two" | "Chapter 2"'))
+        self.assertEqual(self.app.plan(), ['one.pdf', 'Chapter 2.pdf'])
+        self.assertEqual(self.app.batch_names(), ['Chapter 2.pdf'])
+
+    async def test_selection_download_uses_matching_name_not_queue_prefix(self):
+        self.app.state['zip'] = False
+        await self.app.command(self.event('/select 2'))
+        await self.app.deliver()
+        self.assertEqual(self.app.bot.send_file.await_count, 1)
+        self.assertEqual(self.app.bot.send_file.call_args.args[1].name, 'Lessons_002_two.pdf')
+        self.assertFalse(self.app.was_delivered(self.app.items()[0]))
+        self.assertTrue(self.app.was_delivered(self.app.items()[1]))
+
+    async def test_batchsize_caps_explicit_selection_without_losing_rest(self):
+        self.app.state['items'].append(Item(3, 'three.pdf', 3, '2026-12-11').to_dict())
+        await self.app.command(self.event('/select 2-3'))
+        self.app.state['batch_size'] = 1
+        self.assertEqual([i.message_id for i in self.app.batch_items()], [2])
+        self.assertEqual(len(self.app.eligible_items()), 2)
+        await self.app.deliver()
+        await self.app.offer_save()
+        self.assertEqual([i.message_id for i in self.app.batch_items()], [3])
+        self.assertEqual(self.app.batch_names(), ['Lessons_003_three.pdf'])
+
+    async def test_select_all_restores_unselected_files(self):
+        await self.app.command(self.event('/select 2'))
+        await self.app.command(self.event('/select all'))
+        self.assertEqual(len(self.app.batch_items()), 2)
+
+    async def test_invalid_selection_does_not_change_current_selection(self):
+        await self.app.command(self.event('/select 2'))
+        await self.app.command(self.event('/select 1-999'))
+        self.assertEqual(self.app.state['selected_ids'], [2])
+
+    async def test_persistent_link_keeps_names_after_rename_and_queue_clear(self):
+        self.app.state['delivery'] = 'wifi'
+        self.app.lan.ready = True
+        object.__setattr__(self.app.cfg, 'lan_base_url', 'http://192.168.1.2:8765')
+        await self.app.create_wifi_link()
+        job = next(iter(self.app.lan.jobs.values()))
+        old_names = [m.name for m in job.members]
+        await self.app.command(self.event('/replace "Lessons" | "Course"'))
+        self.assertEqual([m.name for m in job.members], old_names)
+        await self.app.command(self.event('/clear'))
+        self.assertIn(job.token, self.app.lan.jobs)
+        self.assertEqual(len(job.members), 2)
+
+    async def test_receipts_do_not_prevent_reusing_existing_link(self):
+        from app.streaming import Member
+        self.app.lan.ready = True
+        items = self.app.items()
+        job = self.app.lan.issue([Member(items[0], 'one.pdf')], 'batch.zip', -100123, 0, self.app.owner)
+        self.app.ledger.mark_delivered(self.app.owner, -100123, items)
+        await self.app.lan_start(job)
+        self.assertIs(self.app.task, asyncio.current_task())
+        self.app.task = None
+
+    async def test_selected_renamed_zip_can_be_downloaded_twice_with_same_link(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        self.app.state['delivery'] = 'wifi'
+        self.app.state['pattern'] = '{stem}{ext}'
+        self.app.state['items'][0]['original'] = 'naruto_episode_10_[sub].mkv'
+        self.app.state['items'][1]['original'] = 'naruto_episode_11_[sub].mkv'
+        self.app.lan.ready = True
+        object.__setattr__(self.app.cfg, 'lan_base_url', 'http://192.168.1.2:8765')
+        await self.app.command(self.event('/select 2'))
+        await self.app.command(self.event('/prefix "naruto_episode_" | "naruto episode "'))
+        await self.app.create_wifi_link()
+        job = next(iter(self.app.lan.jobs.values()))
+        await self.app.command(self.event('/replace "_" | " "'))  # old link retains underscore after episode
+        client = TestClient(TestServer(self.app.lan.app))
+        await client.start_server()
+        try:
+            for _ in range(2):
+                response = await client.get('/download/'+job.token)
+                self.assertEqual(response.status, 200)
+                payload = await response.read()
+                with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                    self.assertEqual(archive.namelist(), ['naruto episode 11_[sub].mkv'])
+                    self.assertEqual(archive.read(archive.namelist()[0]), b'abc')
+                await asyncio.sleep(0)
+            self.assertEqual(self.app.ledger.count(self.app.owner), 1)
+            self.app.bot.send_file.assert_not_awaited()
+        finally:
+            await client.close()
 
     async def test_csv_preview(self):
         await self.app.preview('full')

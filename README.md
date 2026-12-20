@@ -1,4 +1,4 @@
-# Telegram Batch Desk · v1.6
+# Telegram Batch Desk · v1.7
 
 **Select files through your private Telegram bot. Receive one ZIP directly over local Wi-Fi. No complete ZIP or source files stored on the laptop.**
 
@@ -10,7 +10,7 @@ The laptop fetches the original attachments once, applies filename patterns insi
 
 ## Read this first
 
-- For an existing installation, follow **UPGRADE.md**. This release adds `app/lan.py` and the `aiohttp` dependency; replace the full `app` folder **and** install the updated `requirements.txt`.
+- For an existing installation, follow **UPGRADE.md**. Replace the entire `app` folder. If upgrading from before v1.6, also install the updated requirements (including `aiohttp`). Set `LAN_LINK_MINUTES=0` in your existing `.env` for no automatic link expiry.
 - Both devices must be mutually reachable on **trusted shared Wi-Fi**. Guest/client isolation, VPNs, and Windows firewall settings can block it. Matching network names alone is not proof of connectivity.
 - No application-created media files or complete in-RAM archive. Small login sessions, settings, cached entity data, and receipt databases remain on disk. Python/the OS still need ordinary system resources; OS paging is outside the application's control.
 - Safari controls saving on the iPhone. Tap the private link and Download ZIP. A browser confirmation may be required. Select **On My iPhone** in Safari's download settings to avoid an iCloud Drive upload if you want local-only storage. The bot cannot silently change device settings or grant permissions.
@@ -23,7 +23,9 @@ The laptop fetches the original attachments once, applies filename patterns insi
 - Bulk filename patterns, numbering, individual overrides, replacement, and full CSV preview.
 - `/batchsize 10` limits each job to ten files; remaining files stay queued for `/next`.
 - Persistent receipts skip source items already completed by this service.
-- One standard streaming ZIP per batch, bounded content buffers, size/CRC checks, expiring links, and one active operation.
+- One standard streaming ZIP per batch, bounded content buffers, size/CRC checks, persistent reusable links, and one active operation.
+- `/select 1-10,14,20-25` chooses specific queue files. `/prefix` changes only a matching filename start; quoted `/replace` supports exact spaces.
+- Saved links retain their selected files/names across later edits and service restarts. Revoke explicitly with `/revokelinks`.
 - Source messages/files are never edited/deleted. Content protections are not bypassed.
 - Optional explicit `/delivery telegram` fallback preserves the previous stream-upload workflow, but uses more internet data. There is no automatic fallback.
 
@@ -60,6 +62,7 @@ Run `ipconfig`, find the **IPv4 Address under Wireless LAN adapter Wi-Fi**, and 
 LAN_BASE_URL=http://192.168.1.23:8765
 LAN_HOST=0.0.0.0
 LAN_PORT=8765
+LAN_LINK_MINUTES=0
 ```
 
 Do not use the Default Gateway, a VPN/virtual-adapter address, your phone's address, or `0.0.0.0` in the URL. Blank `LAN_BASE_URL` works only when exactly one private IPv4 is detected. If your laptop IP changes, update the value/restart or use a router DHCP reservation.
@@ -167,7 +170,7 @@ Protected sources are shown but not exportable. The control bot itself and ordin
 /downloadall
 ```
 
-Confirm **Create Wi-Fi ZIP link**. Then open the returned private link in **Safari** and tap **Download ZIP over Wi-Fi**. Creating or previewing the page fetches no source files; the download button begins the transfer. Keep the laptop and Wi-Fi connected until it finishes.
+Confirm **Create Wi-Fi ZIP link**. Open the returned **direct ZIP download** link in Safari to start a browser download (Safari may prompt), or use the accompanying landing-page link and tap **Download ZIP over Wi-Fi**. Creating or previewing the page fetches no source files; the download button begins the transfer. Keep the laptop and Wi-Fi connected until it finishes.
 
 `/downloadall` scans history up to safety caps and creates a new queue. Numeric/date variants:
 
@@ -189,7 +192,7 @@ Confirm **Create Wi-Fi ZIP link**. Then open the returned private link in **Safa
 
 `/status` reports stages/bytes; the bot periodically edits a progress message. `/next` confirms the next batch from the **existing queue**, requires `/skipdone on`, and preserves planned names/numbering. Each batch is explicitly confirmed; there is no unattended loop.
 
-Use `/save` instead of `/downloadall` when you already have a queue. `/scan` and `/downloadall` replace it and reset individual overrides, but keep the pattern/preferences. New confirmations create new private links; settings/batch changes invalidate waiting links.
+Use `/save` instead of `/downloadall` when you already have a queue. `/scan` and `/downloadall` replace it and reset individual overrides, but keep the pattern/preferences. New confirmations can create additional independent links. Settings/batch changes invalidate old Telegram confirmation buttons, **not already-created ZIP links**. Each saved ZIP link keeps its own selected-file/name snapshot.
 
 Files are oldest first **within the collected window**. Capped history is read newest-backward then sorted, so the globally oldest messages may not be included. Scan warnings report caps; use additional date windows after finishing a capped queue.
 
@@ -217,9 +220,54 @@ Check Safari's Downloads and Files. The receiving browser chooses where to save 
 | `{chat}` | Source display name |
 | `{id}` | Message ID |
 
-Keep `{ext}` to preserve extensions; individual renames must include their intended extension. Renaming does not convert formats. Unsafe characters are replaced, long names shortened, and name collisions numbered case-insensitively. New patterns reset overrides. Replacement is literal/case-sensitive, affects extensions too, trims spaces surrounding `|`, and permits empty replacement.
+Keep `{ext}` to preserve extensions; individual renames must include their intended extension. Bulk `/prefix` and `/replace` operate on the current planned filename stem and preserve its final extension. Renaming does not convert formats. Unsafe characters are replaced, long names shortened, and name collisions numbered case-insensitively. New patterns reset overrides. Replacement is literal/case-sensitive and preserves the final extension. Quote both strings to preserve exact spaces: `/replace "_" | " "`. Unquoted legacy syntax trims spaces around `|`. An empty replacement is allowed, e.g. `/replace "unwanted" | ""`. Numbers are not regenerated by these text edits.
 
-`/preview 2` shows another page; `/preview full` exports a complete CSV. Formula-like names are escaped for spreadsheet safety. Queue edits invalidate existing link/confirmation assumptions; use `/save` again.
+`/preview 2` shows another page; `/preview full` exports a complete CSV. Formula-like names are escaped for spreadsheet safety. Queue edits invalidate old confirmation buttons. Existing ZIP links deliberately keep their old names/selection; `/save` creates a new snapshot with your latest changes.
+
+## Select and bulk-rename before downloading
+
+Recommended workflow:
+
+```text
+/source @OtherBotUsername
+/scan all
+/pattern {stem}{ext}
+/preview
+/select 1-10,14,20-25
+/prefix "naruto_episode_" | "naruto episode "
+/preview
+/batchsize all
+/save
+```
+
+Confirm **Create Wi-Fi ZIP link**, then open the **direct ZIP download** URL in Safari. The selected renamed files are packaged **together in one ZIP**. Wi-Fi mode is the default; `/delivery wifi` explicitly selects it if you previously used Telegram delivery.
+
+`/pattern {stem}{ext}` first restores original filenames for bulk text editing (without the default chat/sequence prefix). It resets individual overrides, so do it **before** custom edits. `/prefix` then modifies only matching starts:
+
+```text
+naruto_episode_10_1080p.mkv
+→ naruto episode 10_1080p.mkv
+```
+
+The existing `10` and everything after it remain unchanged. `naruto_episode_011_[sub].mkv` becomes `naruto episode 011_[sub].mkv`; leading zeros remain. A name with text before `naruto_episode_` does not match and is left alone.
+
+To replace every underscore in the selected filenames instead:
+
+```text
+/replace "_" | " "
+```
+
+That gives `naruto episode 10 1080p.mkv`. Other characters/numbers and the final extension are preserved (subject to normal filename safety/collision handling). **The quotes matter**: `" "` means one space, `""` means deletion. Prefix/replacement strings are literal, not regex or `{n}` templates. Use `/pattern` when you want newly generated sequence numbers; use `/prefix` to retain episode numbers already present.
+
+Selection details:
+
+- `/select 1-10,14,20-25` uses item numbers from the current `/preview`, with inclusive ranges. It replaces the prior selection. `/select all` restores all queued files.
+- Selection is stored by source message ID, so removing completed entries does not change which remaining files are selected. Preview item numbers can change after `/save`/`/next` removes completed entries; use a fresh preview before changing a selection.
+- `/prefix` and `/replace` affect **all currently selected queued files**, not just the next batch-count prefix. They do not affect excluded files. `/rename N ...` remains an explicit single-item override; `/pattern` intentionally applies queue-wide and resets overrides.
+- `/batchsize 10` still caps each download to ten selected files; `/next` handles subsequent selected files. Use `/batchsize all` if you want the entire chosen selection in one ZIP, subject to byte/ZIP limits.
+- Excluded files remain queued but are not downloaded. `/select all` includes them again. A new source or scan resets the selection to all newly collected files.
+- Creating a link freezes that selection and filenames. To change an already-created ZIP's names, create **a new link** after editing. Existing links remain usable with their original names.
+- Renaming source files is not required: names are written as the ZIP member names before the ZIP is streamed. Source messages stay unchanged.
 
 ## Sources that are other bots
 
@@ -228,12 +276,16 @@ Ownership is not required. The **personal account** reads received actual attach
 ## Receipts, links, retries, and safety
 
 - `/skipdone on` (default) skips recorded source items; `/history` shows receipt counts from `data/delivered.sqlite3`.
-- In Wi-Fi mode, a receipt means the server finished writing the ZIP response. It cannot prove Safari permanently saved/extracted the file. If a late client/storage failure occurred, use `/skipdone off`, `/save` to retry deliberately, then restore skipping.
+- In Wi-Fi mode, a receipt means the server finished writing the ZIP response. It cannot prove Safari permanently saved/extracted the file. If a late client/storage failure occurred, reuse the saved link for a deliberate re-download. Existing links bypass skip-completed filtering because they represent fixed downloadable snapshots; new queues/jobs still honor it.
 - In Telegram mode, receipts are written after successful output-message sends.
-- Failed/incomplete server streams are not recorded. Retries restart the ZIP from the beginning; there is no range/byte resume. Discard partial client files. A crash at the send/receipt boundary can cause duplicates; exactly-once device storage is not guaranteed.
+- Failed/incomplete server streams are not recorded. Retries use the same persistent link but restart the ZIP from the beginning; there is no range/byte resume. Discard partial client files. A new transfer fetches source bytes from Telegram again because there is no stored archive cache. A crash at the send/receipt boundary can cause duplicates; exactly-once device storage is not guaranteed.
 - Receipt identities are account + source + message + media, not checksums across different messages/chats. Reposts may count as new. Manual device downloads and pre-v1.3 runs are unknown.
-- The high-entropy bearer link permits **one download attempt** and expires after 15 minutes by default. Landing-page views do not consume it; actual download does. A disconnect needs a fresh `/save` link. HEAD/prefetch inspection does not trigger transfer; range requests are rejected.
-- New links, state changes, restart, or `/cancel` revoke waiting links. Only one active operation is allowed. The bot is owner-only, but anyone on the LAN with the link can use it; keep links private.
+- New ZIP links have **no automatic expiry by default** (`LAN_LINK_MINUTES=0`) and can be reused. A positive value enables an optional start window in minutes. Expiry is checked only when a download starts, never to terminate an active transfer.
+- Link metadata lives in `data/wifi-links.json` (only item/name/token metadata, no file bytes). Keep it private and preserve it during updates. Links survive process restarts and queue/source/naming changes. Keep the laptop address/port stable for the original URLs to remain reachable. Old in-memory v1.6 links are not migrated; create new links once after updating.
+- `/revokelinks` permanently revokes **all** saved links without clearing the queue, names, sessions, or receipts. `/clear` clears the queue **but does not revoke ZIP links**. `/cancel` stops the active stream; it leaves saved links usable for retry. Stop the service to make all links temporarily unreachable.
+- A direct `/download/TOKEN` link starts a browser download when opened; a `/batch/TOKEN` landing page offers a download button. Browser prompts may still be required. HEAD inspection does not trigger a transfer; range requests are rejected. Reopening a direct link intentionally re-downloads its entire fixed ZIP, even after completion.
+- The laptop must be running, the data folder retained, the same personal account authorized, source messages still available, and both devices reachable on trusted LAN. Persistent links are not hosted permanent copies. Optional expiry or manual revocation can also make them unavailable.
+- Only one active operation is allowed. Multiple links may exist, but simultaneous ZIP transfers are blocked. Keeping links means their small metadata file grows over time; `/revokelinks` removes all records. The bot is owner-only, but anyone on the LAN with a saved link can use it—keep links private.
 - The local server checks actual TCP peer addresses (private IPv4/loopback), ignores forwarded headers, serves no project/session files, and disables ordinary access logs. These protections do **not** make public proxying safe. Do not port-forward, tunnel, or reverse-proxy it.
 - HTTP is **not encrypted** against a compromised router/local observer. Use only trusted private Wi-Fi. Do not share links or expose source files you are not authorized to save.
 - Account/bot sessions and `.env` grant sensitive access. Keep the entire data folder private. Host permissions/encryption, OS paging, logs, and backups are your responsibility. `/clear` does not delete sessions/receipts or source messages.
@@ -259,7 +311,10 @@ Ownership is not required. The **personal account** reads received actual attach
 | `/pattern PATTERN` | Bulk naming pattern; reset overrides |
 | `/preview [page\|full]` | Show names or CSV |
 | `/rename N name.ext` / `/resetname N` | Individual override |
-| `/replace old \| new` | Replace text in current planned names |
+| `/prefix "old" \| "new"` | Replace matching filename start in selection; preserve suffix/numbers |
+| `/replace "_" \| " "` | Literal replacement in selected stems; preserve extensions |
+| `/select 1-10,14` / `/select all` | Choose files by preview numbers/ranges |
+| `/revokelinks` | Revoke all persistent links; keep queue/names/receipts |
 | `/batchsize [N\|all]` | Show/set maximum files per job |
 | `/delivery wifi` / `/delivery telegram` | Local browser ZIP (default) or Telegram upload |
 | `/zip on` / `/zip off` | ZIP on; separate files require Telegram delivery |
@@ -268,7 +323,7 @@ Ownership is not required. The **personal account** reads received actual attach
 | `/next` | Advance existing queue; requires skipping on |
 | `/skipdone on` / `/skipdone off` | Skip/allow recorded completions |
 | `/history` | Receipt counts |
-| `/status` / `/cancel` | Progress, stop work/revoke pending link |
+| `/status` / `/cancel` | Progress or stop active work; saved links remain usable |
 | `/purgetemp` | Remove old-version media; keep queue/receipts |
 | `/clear` | Clear queue/overrides/legacy media; keep receipts/preferences |
 | `/help` | Usage |
@@ -277,7 +332,7 @@ Ownership is not required. The **personal account** reads received actual attach
 
 **Local page won't open:** first test the `/health` URL in Safari. Use the laptop's real Wi-Fi IPv4, private-network firewall access, no guest isolation/VPN interference, and keep the service running. Never disable the firewall or expose the service publicly as a workaround.
 
-**Link expired/used/changed:** request `/save` and confirm for a fresh link. Open the new landing link, not a cached old download URL. No downloads occur from the landing page alone.
+**Old short-expiry links:** update, set `LAN_LINK_MINUTES=0` in your actual `.env`, restart, and create a new link. Persistent v1.7 links are stored on disk; old v1.6 in-memory links cannot survive the upgrade. If revoked or source content is gone, a link cannot be used. Failed streams can retry the same persistent link from the beginning.
 
 **Port already in use:** stop old bot instances. If changing LAN_PORT, update the URL and firewall rule to match, then restart.
 
@@ -296,7 +351,7 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 python -m compileall -q app tests
 ```
 
-122 local tests passed at packaging, including loopback HTTP ZIP downloads, expiry/use/revocation/peer checks, no Telegram media upload in Wi-Fi mode, no application media-file writes, receipt/queue behavior, naming, ZIP integrity, and bounded-memory upload tests. Telegram account traffic is mocked. A synthetic 64 MiB generator/uploader test checks under 8 MiB traced Python allocations; this is not whole-process RSS/live-network benchmarking.
+143 local tests passed at packaging, including loopback HTTP ZIP downloads, persistent/reusable/revoked links and restart recovery, prefix/quoted-space edits, file selection, expiry-at-start-only checks, peer checks, no Telegram media upload in Wi-Fi mode, no application media-file writes, receipt/queue behavior, naming, ZIP integrity, and bounded-memory upload tests. Telegram account traffic is mocked. A synthetic 64 MiB generator/uploader test checks under 8 MiB traced Python allocations; this is not whole-process RSS/live-network benchmarking.
 
 **Not verified here:** actual Windows firewall/router/iPhone Safari behavior, real Telegram transfers, Docker build/LAN publication, or permanent device saving. Try one small non-sensitive file first.
 

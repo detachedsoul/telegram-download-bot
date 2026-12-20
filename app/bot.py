@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 from telethon import Button, TelegramClient, events, errors, functions, types, utils
 from .config import Config
-from .core import DEFAULT_PATTERN, Item, build_plan, message_item, safe_name, validate_pattern, telegram_media_key
+from .core import DEFAULT_PATTERN, Item, build_plan, message_item, safe_name, validate_pattern, telegram_media_key, replacement_args, parse_selection
 from .lan import LanServer, lan_base_url
 from .ledger import DeliveryLedger
 from .streaming import Member, zip_size, stream_zip, upload_stream, PART_SIZE, MAX_UPLOAD_BYTES
@@ -36,7 +36,10 @@ HELP = """Your private Telegram batch desk
 Individual changes (number comes from /preview):
 /rename 3 New filename.pdf
 /resetname 3
-/replace old text | new text — replace text in every planned name
+/replace "_" | " " — replace underscores with spaces, preserving extension
+/prefix "naruto_episode_" | "naruto episode " — replace matching start only
+/select 1-10,13,16-20 — choose files by preview number; /select all resets
+/revokelinks — revoke persistent ZIP links (names/queue stay intact)
 
 /batchsize N — set maximum FILES per download job; /batchsize all removes the count cap
 /next — confirm the next batch from the current queue
@@ -74,7 +77,7 @@ class BatchBot:
         self.ledger = DeliveryLedger(config.data / "delivered.sqlite3")
         self.state_path = config.data / "state.json"
         self.state = {"source": None, "items": [], "pattern": DEFAULT_PATTERN,
-                      "overrides": {}, "zip": True, "skip_done": True, "batch_size": None, "delivery": "wifi", "revision": 0}
+                      "overrides": {}, "zip": True, "skip_done": True, "batch_size": None, "delivery": "wifi", "selected_ids": None, "revision": 0}
         if self.state_path.exists():
             self.state.update(json.loads(self.state_path.read_text(encoding="utf-8")))
         self.sources = []
@@ -88,10 +91,9 @@ class BatchBot:
         self.work_root = config.data / "batches"
         self.work_root.mkdir(exist_ok=True, mode=0o700)
         self.lan = LanServer(self.lan_start, self.lan_read, self.lan_progress,
-                             self.lan_complete, self.lan_failure, config.lan_link_minutes * 60)
+                             self.lan_complete, self.lan_failure, config.lan_link_minutes * 60, config.data / "wifi-links.json")
 
     def persist(self):
-        self.lan.invalidate()
         self.state["revision"] += 1
         tmp = self.state_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
@@ -104,8 +106,19 @@ class BatchBot:
     def batch_items(self):
         """Selected prefix only; remaining queue entries are never discarded."""
         items = self.items()
+        selected = self.state["selected_ids"]
+        if selected is not None:
+            items = [item for item in items if item.message_id in selected]
         limit = self.state["batch_size"]
         return items[:limit] if limit is not None else items
+
+    def batch_names(self):
+        by_id = {item.message_id: name for item, name in zip(self.items(), self.plan())}
+        return [by_id[item.message_id] for item in self.batch_items()]
+
+    def eligible_items(self):
+        selected = self.state["selected_ids"]
+        return [item for item in self.items() if selected is None or item.message_id in selected]
 
     def pending_count(self):
         return sum(not self.was_delivered(item) for item in self.items())
@@ -205,6 +218,7 @@ class BatchBot:
             raise ValueError("This source is listed for visibility, but Telegram marks it as content-protected. Export is not supported.")
         self.state["source"] = {"id": source["id"], "title": source["title"], "kind": source.get("kind", "chat")}
         self.state["items"], self.state["overrides"] = [], {}
+        self.state["selected_ids"] = None
         self.persist()
         await self.say(f"Source: {source['title']}\nUse /scan 1000, /scan all, or /scan START-DATE END-DATE. No individual file selection needed.")
 
@@ -331,6 +345,7 @@ class BatchBot:
         found.sort(key=lambda x: x.message_id)
         self.state["items"] = [item.to_dict() for item in found]
         self.state["overrides"] = {}
+        self.state["selected_ids"] = None
         self.persist()
         total = sum(item.size for item in found)
         warning = ""
@@ -341,7 +356,6 @@ class BatchBot:
         await self.say(f"Collected {len(found):,} pending files · {human(total)} reported size.\nSkipped {skipped:,} previously completed by this service (skipdone {'on' if self.state['skip_done'] else 'off'}).\nOrder: oldest first. Pattern: {self.state['pattern']}{warning}\nUse /preview, /pattern, /zip on, then /save.")
 
     async def preview(self, argument):
-        self.remove_completed()
         items = self.items()
         names = self.plan()
         if not items:
@@ -364,9 +378,10 @@ class BatchBot:
         except ValueError:
             raise ValueError("Use /preview, /preview 2, or /preview full.")
         page = min(page, (len(items)+9)//10)
-        lines = [f"Preview · page {page}/{(len(items)+9)//10} · {len(items)} queued files. Next download: first {len(self.batch_items())} file(s)."]
+        lines = [f"Preview · page {page}/{(len(items)+9)//10} · {len(items)} queued files. Next download: up to {len(self.batch_items())} selected file(s); completed items are skipped at /save."]
         for idx in range((page-1)*10, min(page*10, len(items))):
-            lines.append(f"\n{idx+1}. {items[idx].original[:80]}\n→ {names[idx][:110]}")
+            mark = "[selected] " if self.state["selected_ids"] is None or items[idx].message_id in self.state["selected_ids"] else "[excluded] "
+            lines.append(f"\n{idx+1}. {mark}{items[idx].original[:80]}\n→ {names[idx][:110]}")
         lines.append("\n/preview full exports all names. /rename NUMBER newname.ext changes one item.")
         await self.say("\n".join(lines))
 
@@ -377,11 +392,11 @@ class BatchBot:
     async def offer_save(self):
         self.cleanup_expired()
         skipped = self.remove_completed()
-        if not self.state["items"]:
-            return await self.say("No pending files in this scan/batch. Completed files were skipped if /skipdone is on. Use /history to see receipts, or scan a different window.")
+        if not self.batch_items():
+            return await self.say("No pending files in this selection/scan/batch. Completed files were skipped if /skipdone is on. Use /history to see receipts, or scan a different window.")
         total = self.preflight()
         selected = len(self.batch_items())
-        remaining = len(self.state["items"]) - selected
+        remaining = len(self.eligible_items()) - selected
         note = f"\nSkipped {skipped} previously completed item(s)." if skipped else ""
         label = "Download all pending files" if self.state["batch_size"] is None else f"Download next {selected} file(s)"
         if self.state["delivery"] == "wifi":
@@ -399,7 +414,7 @@ class BatchBot:
         for n, item in enumerate(items, 1):
             if item.size > self.cfg.max_file_bytes:
                 raise ValueError(f"Item {n} exceeds MAX_FILE_MB ({human(self.cfg.max_file_bytes)}). Narrow the batch or adjust the limit only if Telegram supports it. No files were downloaded.")
-        names = self.plan()[:len(items)]
+        names = self.batch_names()
         wifi = self.state["delivery"] == "wifi"
         if wifi and not self.state["zip"]:
             raise ValueError("Wi-Fi delivery sends one ZIP. Use /zip on, or deliberately choose /delivery telegram for separate documents.")
@@ -459,20 +474,19 @@ class BatchBot:
         self.preflight()
         base = lan_base_url(self.cfg.lan_base_url, self.cfg.lan_port)
         items = self.batch_items()
-        names = self.plan()[:len(items)]
+        names = self.batch_names()
         members = [Member(item, name) for item, name in zip(items, names)]
         name = safe_name(f"{self.state['source']['title']}_{items[0].message_id}-{items[-1].message_id}.zip")
         job = self.lan.issue(members, name, self.state["source"]["id"], self.state["revision"], self.owner)
-        await self.say(f"Your private Wi-Fi ZIP link:\n{base}/batch/{job.token}\n\nOpen in Safari on your iPhone and tap Download ZIP over Wi-Fi. Both devices must stay on the same trusted Wi-Fi, and this computer must stay running. No files are fetched until you start the browser download.\n{len(items)} files · {human(zip_size(members))} · link expires in {self.cfg.lan_link_minutes} minutes and permits one download attempt. Never share it. A new link or a batch/settings change invalidates the old link.\nNo ZIP is uploaded back to Telegram. Safari controls where it saves; choose On My iPhone if you don't want an iCloud upload. Use /status for progress, /cancel to revoke, or /save for a fresh link.", link_preview=False)
+        lifetime = "No automatic expiry; reusable until you revoke it." if not self.cfg.lan_link_minutes else f"New downloads may start for {self.cfg.lan_link_minutes} minutes. Running downloads are not stopped by expiry."
+        await self.say(f"Your persistent Wi-Fi ZIP link:\n{base}/batch/{job.token}\n\nDirect ZIP download (open in Safari):\n{base}/download/{job.token}\n\n{len(items)} files · {human(zip_size(members))} · {lifetime}\nThis link freezes this selection and its renamed filenames. Later edits/new batches do not change or revoke it. Re-opening it intentionally re-downloads the same ZIP, even if completion receipts exist.\nBoth devices must stay on the same trusted Wi-Fi, with this computer running. No source files are fetched until the ZIP download starts. No local media files and no ZIP upload to Telegram. Safari controls saving.\nLinks survive service restarts if the same data folder and laptop address/port are kept. Use /revokelinks to revoke all saved links. Never share these bearer links.", link_preview=False)
 
     async def lan_start(self, job):
         async with self.ui_lock:
             if self.busy():
                 raise ValueError("An operation is running. Wait for it to finish or use /cancel in the bot.")
-            if job.revision != self.state["revision"] or job.owner != self.owner or self.state["delivery"] != "wifi":
-                raise ValueError("Batch/settings changed. Request a fresh /save confirmation in your bot.")
-            if self.state["skip_done"] and any(self.was_delivered(member.item) for member in job.members):
-                raise ValueError("Some source items are already completed. Use /save for a refreshed batch.")
+            if job.owner != self.owner:
+                raise ValueError("This link belongs to a different signed-in account.")
             self.task = asyncio.current_task()
             self.progress_message = None
             self.last_progress = 0.0
@@ -496,14 +510,14 @@ class BatchBot:
         job.completed = True
         self.phase = "Idle"
         try:
-            await self.say(f"Wi-Fi ZIP stream finished: {len(job.members)} files. Check Safari Downloads/Files on your iPhone. The server finished sending; it cannot verify that the browser saved a permanent copy.\nNo source files or complete ZIP were stored on this computer and no ZIP was uploaded to Telegram. {self.pending_count()} pending file(s) remain. Use /next for the next batch. To re-download this batch deliberately: /skipdone off, then /save.")
+            await self.say(f"Wi-Fi ZIP stream finished: {len(job.members)} files. Check Safari Downloads/Files on your iPhone. The server finished sending; it cannot verify that the browser saved a permanent copy.\nNo source files or complete ZIP were stored on this computer and no ZIP was uploaded to Telegram. {self.pending_count()} pending file(s) remain. Use /next for the next batch. The same saved link can re-download this exact batch; /skipdone only affects new queues/jobs.")
         except Exception:
             log.warning("Could not send Wi-Fi completion notice; browser stream completed.")
 
     async def lan_failure(self, job):
         self.phase = "Idle"
         try:
-            await self.say("Wi-Fi ZIP transfer interrupted. No completion receipt was recorded for this attempt. Discard any partial browser download, use /save for a fresh link, and restart. No downloaded media is kept on this computer.")
+            await self.say("Wi-Fi ZIP transfer interrupted. No completion receipt was recorded for this attempt. Discard any partial browser download and retry the same saved link from the beginning. No downloaded media is kept on this computer.")
         except Exception:
             log.warning("Could not send Wi-Fi failure notice.")
 
@@ -516,7 +530,7 @@ class BatchBot:
         self.preflight()
         entity = await self.source_entity()
         items = self.batch_items()
-        names = self.plan()[:len(items)]
+        names = self.batch_names()
         members = [Member(item, name) for item, name in zip(items, names)]
         source_id = self.state["source"]["id"]
         sent = 0
@@ -573,7 +587,7 @@ class BatchBot:
                 return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly group/channel history and bot chat files available to this account can be used. Phone number is not displayed.")
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
-                return await self.say(f"{self.phase}\nStorage: bounded RAM streaming; no local media files\nDelivery: {self.state['delivery']}\nWi-Fi links waiting: {self.lan.waiting}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+                return await self.say(f"{self.phase}\nStorage: bounded RAM streaming; no local media files\nDelivery: {self.state['delivery']}\nWi-Fi links waiting: {self.lan.waiting}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nSelected queue entries: {len(self.eligible_items())}\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
             if cmd == "/history":
                 source = self.state["source"]
                 total = self.ledger.count(self.owner)
@@ -584,9 +598,7 @@ class BatchBot:
                     self.task.cancel()
                     await self.say("Cancellation requested. Waiting for the current operation to stop.")
                 else:
-                    count = self.lan.waiting
-                    self.lan.invalidate()
-                    await self.say("Pending Wi-Fi download link revoked." if count else "No operation is running.")
+                    await self.say("No operation is running. Persistent links are unchanged; use /revokelinks to revoke them.")
                 return
             if self.busy():
                 return await self.say("An operation is running. Use /status or /cancel first.")
@@ -644,17 +656,42 @@ class BatchBot:
                     self.state["overrides"].pop(key, None)
                 self.persist()
                 await self.say(f"Item {number}: {self.plan()[int(number)-1]}")
-            elif cmd == "/replace":
-                old, separator, new = args.partition("|")
-                old, new = old.strip(), new.strip()
-                if not separator or not old:
-                    raise ValueError("Use /replace old text | new text. Replacement may be empty.")
+            elif cmd == "/select":
+                if args.lower() == "all":
+                    self.state["selected_ids"] = None
+                else:
+                    numbers = parse_selection(args, len(self.state["items"]))
+                    self.state["selected_ids"] = [item.message_id for number, item in enumerate(self.items(), 1) if number in numbers]
+                self.persist()
+                await self.say(f"Selected {len(self.eligible_items())} queued file(s). /batchsize still caps each job. Bulk /prefix and /replace apply only to this selection. /preview shows names; /save creates the ZIP link. /select all restores all files.")
+            elif cmd in ("/replace", "/prefix"):
+                old, new = replacement_args(args)
                 names = self.plan()
                 if not names:
                     raise ValueError("Use /scan first.")
-                self.state["overrides"] = {str(item.message_id): name.replace(old, new) for item, name in zip(self.items(), names)}
+                selected = {item.message_id for item in self.eligible_items()}
+                changes = 0
+                overrides = dict(self.state["overrides"])
+                for item, name in zip(self.items(), names):
+                    if item.message_id not in selected:
+                        continue
+                    stem, ext = Path(name).stem, Path(name).suffix
+                    if cmd == "/prefix":
+                        result = new + stem[len(old):] if stem.startswith(old) else stem
+                    else:
+                        result = stem.replace(old, new)
+                    updated = result + ext  # File extension is not edited by bulk text operations.
+                    if updated != name:
+                        changes += 1
+                    overrides[str(item.message_id)] = updated
+                self.state["overrides"] = overrides
                 self.persist()
+                await self.say(f"Updated {changes} selected filename(s). Episode numbers and unmatched characters stay unchanged. Extensions preserved. Existing ZIP links keep their old snapshot; /save creates a link with these new names.")
                 await self.preview("")
+            elif cmd == "/revokelinks":
+                count = len(self.lan.jobs)
+                self.lan.invalidate()
+                await self.say(f"Revoked {count} saved Wi-Fi ZIP link(s). Queue, names, login, and completion receipts kept.")
             elif cmd == "/preview":
                 await self.preview(args)
             elif cmd == "/zip":
@@ -680,11 +717,12 @@ class BatchBot:
                 await self.say(f"Removed {count} legacy temporary folder(s). Queue, login sessions, settings, and completion receipts are unchanged. New transfers do not create local media files.")
             elif cmd == "/clear":
                 self.state["items"], self.state["overrides"] = [], {}
+                self.state["selected_ids"] = None
                 self.persist()
                 for path in self.work_root.iterdir():
                     if path.is_dir():
                         shutil.rmtree(path)
-                await self.say("Batch plan and local working files cleared. Completion receipts, source, pattern, and preferences kept. Files already sent to Telegram are not deleted.")
+                await self.say("Batch plan and local working files cleared. Completion receipts, persistent ZIP links, source, pattern, and preferences kept. Use /revokelinks to revoke saved links. Files already sent to Telegram are not deleted.")
             else:
                 await self.say("Unknown command. Use /help.")
         except ValueError as exc:

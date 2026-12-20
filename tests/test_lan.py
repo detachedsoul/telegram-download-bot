@@ -75,12 +75,13 @@ class LanHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.started.assert_not_awaited()
         self.assertFalse(self.job.used)
 
-    async def test_used_link_cannot_be_downloaded_twice(self):
+    async def test_persistent_link_can_be_downloaded_twice(self):
         response = await self.client.get('/download/' + self.job.token)
         await response.read()
         again = await self.client.get('/download/' + self.job.token)
-        self.assertEqual(again.status, 410)
-        self.started.assert_awaited_once()
+        self.assertEqual(again.status, 200)
+        await again.read()
+        self.assertEqual(self.started.await_count, 2)
 
     async def test_expired_and_unknown_links_fail(self):
         self.job.expires = time.time()-1
@@ -89,10 +90,10 @@ class LanHTTPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 410)
         self.started.assert_not_awaited()
 
-    async def test_new_link_invalidates_old_one(self):
+    async def test_new_link_keeps_old_snapshot_available(self):
         self.lan.issue(self.members, 'New.zip', -100123, 1, 123)
         response = await self.client.get('/batch/' + self.job.token)
-        self.assertEqual(response.status, 410)
+        self.assertEqual(response.status, 200)
 
     async def test_busy_or_changed_batch_does_not_consume_link(self):
         self.started.side_effect = ValueError('Operation already running')
@@ -139,6 +140,51 @@ class LanHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.lan.waiting, 0)
         response = await self.client.get('/batch/' + self.job.token)
         self.assertEqual(response.status, 410)
+
+class PersistentLinkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_snapshot_survives_server_restart_and_revocation_is_durable(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'wifi-links.json'
+            members = [Member(Item(1, 'original.txt', 3, '2026-12-11'), 'renamed.txt')]
+            args = (AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock())
+            first = LanServer(*args, storage_path=path)
+            first.ready = True
+            job = first.issue(members, 'batch.zip', -100, 4, 123)
+            self.assertEqual(job.expires, 0)
+            await first.stop()
+            second = LanServer(*args, storage_path=path)
+            restored = second.jobs[job.token]
+            self.assertEqual(restored.members[0].name, 'renamed.txt')
+            self.assertEqual(restored.members[0].item.original, 'original.txt')
+            self.assertFalse(restored.active)
+            self.assertEqual(restored.source_id, -100)
+            second.invalidate()
+            third = LanServer(*args, storage_path=path)
+            self.assertEqual(third.jobs, {})
+
+    async def test_expiry_only_checked_before_start_not_during_stream(self):
+        args = (AsyncMock(), None, AsyncMock(), AsyncMock(), AsyncMock())
+        lan = None
+        async def reader(job, member):
+            job.expires = time.time()-1  # Simulate expiring after transfer started.
+            yield b'abc'
+        lan = LanServer(args[0], reader, args[2], args[3], args[4], ttl_seconds=60)
+        client = TestClient(TestServer(lan.app))
+        await client.start_server()
+        lan.ready = True
+        try:
+            members = [Member(Item(1, 'a.txt', 3, '2026-12-11'), 'a.txt')]
+            job = lan.issue(members, 'batch.zip', -100, 0, 123)
+            response = await client.get('/download/'+job.token)
+            payload = await response.read()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(len(payload), zip_size(members))
+            response = await client.get('/download/'+job.token)
+            self.assertEqual(response.status, 410)
+        finally:
+            await client.close()
 
 if __name__ == '__main__':
     unittest.main()
