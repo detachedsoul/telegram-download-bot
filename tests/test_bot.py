@@ -257,6 +257,62 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('@testowner', text)
         self.assertNotIn('DO_NOT_DISPLAY', text)
 
+    async def test_bot_chats_are_listed_and_people_excluded(self):
+        from telethon import types
+        async def dialogs(**kwargs):
+            if kwargs['folder'] == 0:
+                for id, bot in ((100, True), (200, False)):
+                    yield SimpleNamespace(id=id, name='FileBot' if bot else 'Person', is_group=False,
+                        is_channel=False, entity=types.User(id=id, bot=bot, first_name='Name'))
+        self.app.user.iter_dialogs = dialogs
+        await self.app.load_sources('')
+        self.assertEqual([s['id'] for s in self.app.sources], [100])
+        self.assertEqual(self.app.sources[0]['kind'], 'bot')
+
+    async def test_own_control_bot_is_not_listed(self):
+        from telethon import types
+        self.app.control_bot_id = 100
+        async def dialogs(**kwargs):
+            if kwargs['folder'] == 0:
+                yield SimpleNamespace(id=100, name='Own bot', is_group=False, is_channel=False,
+                    entity=types.User(id=100, bot=True, first_name='Own bot'))
+        self.app.user.iter_dialogs = dialogs
+        await self.app.load_sources('')
+        self.assertEqual(self.app.sources, [])
+
+    async def test_direct_other_bot_selection(self):
+        from telethon import types
+        self.app.user.get_entity.return_value = types.User(id=100, bot=True, first_name='File Bot', username='FileBot')
+        await self.app.direct_source('https://t.me/FileBot?start=example')
+        self.assertEqual(self.app.state['source'], {'id': 100, 'title': 'File Bot', 'kind': 'bot'})
+        self.app.user.get_entity.assert_awaited_once_with('@FileBot')
+
+    async def test_direct_control_bot_rejected(self):
+        from telethon import types
+        self.app.control_bot_id = 100
+        self.app.user.get_entity.return_value = types.User(id=100, bot=True, first_name='Own Bot')
+        with self.assertRaisesRegex(ValueError, 'own control bot'):
+            await self.app.direct_source('@ownbot')
+
+    async def test_bot_scan_collects_received_files_only(self):
+        from datetime import datetime, timezone
+        from telethon import types
+        self.app.user.get_entity.return_value = types.User(id=100, bot=True, first_name='File Bot')
+        self.app.state['source'] = {'id': 100, 'title': 'File Bot', 'kind': 'bot'}
+        async def messages(entity, **kwargs):
+            for id, outgoing in ((3, False), (2, True), (1, False)):
+                yield SimpleNamespace(id=id, out=outgoing, date=datetime.now(timezone.utc),
+                    file=SimpleNamespace(name=f'{id}.pdf', ext='.pdf', size=3))
+        self.app.user.iter_messages = messages
+        await self.app.scan('100')
+        self.assertEqual([i['message_id'] for i in self.app.state['items']], [1, 3])
+
+    async def test_direct_personal_chat_still_rejected(self):
+        from telethon import types
+        self.app.user.get_entity.return_value = types.User(id=200, bot=False, first_name='Person')
+        with self.assertRaisesRegex(ValueError, 'Ordinary personal chats'):
+            await self.app.direct_source('@someone')
+
     async def test_csv_preview(self):
         await self.app.preview('full')
         data = self.app.bot.send_file.call_args.args[1]

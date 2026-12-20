@@ -21,7 +21,7 @@ from .core import DEFAULT_PATTERN, Item, build_plan, message_item, safe_name, va
 log = logging.getLogger("batchbot")
 HELP = """Your private Telegram batch desk
 
-1. /sources — choose a group/channel you can access
+1. /sources — choose a group, channel, or bot chat you can access
 2. /scan 1000 — collect all file messages in its latest 1,000 messages
    /scan all — scan history, up to the configured safety cap
    /scan 2026-12-01 2026-12-11 — inclusive UTC date range
@@ -36,7 +36,7 @@ Individual changes (number comes from /preview):
 /replace old text | new text — replace text in every planned name
 
 /account — check the signed-in personal account
-/source GROUP_LINK — select a group directly
+/source @username — select a group, channel, or bot directly
 /status · /cancel · /clear · /help
 
 Fields: {n:03d}, {stem}, {ext}, {date}, {chat}, {id}.
@@ -68,6 +68,7 @@ class BatchBot:
         self.task = None
         self.phase = "Idle"
         self.owner = None
+        self.control_bot_id = None
         self.last_progress = 0.0
         self.progress_message = None
         self.work_root = config.data / "batches"
@@ -131,28 +132,33 @@ class BatchBot:
                 pass
 
     async def load_sources(self, query):
-        self.phase = "Loading main and archived groups/channels"
+        self.phase = "Loading main and archived groups, channels, and bot chats"
         found = {}
         # Query both Telegram folders explicitly; custom folders are filtered
         # views of these chats. Deduplicate pinned/migrated/overlapping entries.
         for folder in (0, 1):
             async for dialog in self.user.iter_dialogs(limit=None, folder=folder, ignore_migrated=True):
-                if not (dialog.is_group or dialog.is_channel):
+                is_bot = bool(getattr(dialog.entity, "bot", False))
+                if not (dialog.is_group or dialog.is_channel or is_bot):
                     continue
+                if dialog.id == self.control_bot_id:
+                    continue  # Do not recursively collect this tool's own outputs.
                 title = dialog.name or str(dialog.id)
                 username = getattr(dialog.entity, "username", "") or ""
                 search = query.strip().lstrip("@").casefold()
                 if search not in title.casefold() and search not in username.casefold():
                     continue
-                found[dialog.id] = {"id": dialog.id, "title": title,
+                found[dialog.id] = {"id": dialog.id, "title": title, "kind": "bot" if is_bot else "chat",
                                     "protected": bool(getattr(dialog.entity, "noforwards", False))}
         self.sources = sorted(found.values(), key=lambda source: source["title"].casefold())
         await self.source_page(0)
 
     async def select_source(self, source):
+        if source["id"] == self.control_bot_id:
+            raise ValueError("This tool's own control bot cannot be a source. Choose the other bot instead.")
         if source.get("protected"):
-            raise ValueError("This group is listed for visibility, but Telegram marks it as content-protected. Export is not supported.")
-        self.state["source"] = {"id": source["id"], "title": source["title"]}
+            raise ValueError("This source is listed for visibility, but Telegram marks it as content-protected. Export is not supported.")
+        self.state["source"] = {"id": source["id"], "title": source["title"], "kind": source.get("kind", "chat")}
         self.state["items"], self.state["overrides"] = [], {}
         self.persist()
         await self.say(f"Source: {source['title']}\nUse /scan 1000, /scan all, or /scan START-DATE END-DATE. No individual file selection needed.")
@@ -161,7 +167,7 @@ class BatchBot:
         """Resolve a user-supplied Telegram reference, never automatically join."""
         reference = argument.strip()
         if not reference:
-            raise ValueError("Use /source @groupusername, /source https://t.me/groupname, or /source a private invite link to a group you already belong to.")
+            raise ValueError("Use /source @botusername, /source @groupusername, or /source a Telegram group/bot link. Private group invite links require existing membership.")
         invite = None
         if re.fullmatch(r"-?[0-9]+", reference):
             target = int(reference)
@@ -199,18 +205,20 @@ class BatchBot:
                 entity = await self.user.get_entity(target)
             except ValueError:
                 raise ValueError("This account could not resolve that group. Run /sources to refresh its chat cache, then try the group's @username or a current invite link. Private message links and numeric IDs need a cached peer.")
-        if not isinstance(entity, (types.Chat, types.Channel)):
-            raise ValueError("That reference is not a group or channel.")
+        is_bot = isinstance(entity, types.User) and bool(entity.bot)
+        if not isinstance(entity, (types.Chat, types.Channel)) and not is_bot:
+            raise ValueError("That reference is not a group, channel, or bot. Ordinary personal chats are not supported.")
         if getattr(entity, "left", False) or getattr(entity, "kicked", False):
             raise ValueError("The signed-in account is not a member of that group/channel. Check /account and join using Telegram first.")
-        await self.select_source({"id": utils.get_peer_id(entity), "title": entity.title,
+        title = (utils.get_display_name(entity) or getattr(entity, "username", "") or str(entity.id)) if is_bot else entity.title
+        await self.select_source({"id": utils.get_peer_id(entity), "title": title, "kind": "bot" if is_bot else "chat",
                                   "protected": bool(getattr(entity, "noforwards", False))})
 
     async def source_page(self, page):
         if not self.sources:
-            return await self.say("No matching groups/channels found in the main or archived lists. Try /sources without a filter, check /account, or use /source GROUP_LINK.")
+            return await self.say("No matching groups, channels, or bot chats found in the main or archived lists. Try /sources without a filter, check /account, or use /source GROUP_LINK.")
         page = max(0, min(page, (len(self.sources)-1)//8))
-        buttons = [[Button.inline((("[Protected] " if s.get("protected") else "") + s["title"])[:55], f"src:{s['id']}".encode())]
+        buttons = [[Button.inline((("[Protected] " if s.get("protected") else "") + ("[Bot] " if s.get("kind") == "bot" else "") + s["title"])[:55], f"src:{s['id']}".encode())]
                    for s in self.sources[page*8:(page+1)*8]]
         nav = []
         if page:
@@ -219,12 +227,14 @@ class BatchBot:
             nav.append(Button.inline("Next →", f"page:{page+1}".encode()))
         if nav:
             buttons.append(nav)
-        await self.say(f"Found {len(self.sources)} group(s)/channel(s) in main + archive · page {page+1}/{(len(self.sources)+7)//8}\nSearch title or username: /sources search text\nMissing one? /source GROUP_LINK · Verify login: /account\n[Protected] entries are visible but cannot be exported.", buttons=buttons)
+        await self.say(f"Found {len(self.sources)} group(s)/channel(s)/bot chat(s) in main + archive · page {page+1}/{(len(self.sources)+7)//8}\nSearch title or username: /sources search text\nMissing one? /source @username · Verify login: /account\n[Protected] entries are visible but cannot be exported.", buttons=buttons)
 
     async def source_entity(self):
         source = self.state["source"]
         if not source:
             raise ValueError("Choose a source with /sources first.")
+        if source["id"] == self.control_bot_id:
+            raise ValueError("The control bot cannot be used as a source. Choose the other bot with /source @username.")
         entity = await self.user.get_entity(source["id"])
         if getattr(entity, "noforwards", False):
             raise ValueError("This source protects its content. This bot does not export protected content.")
@@ -253,12 +263,14 @@ class BatchBot:
             raise ValueError("Use /scan 1000, /scan all, or /scan YYYY-MM-DD YYYY-MM-DD.")
         await self.progress("Scanning history. Every downloadable media/file message in the range is included; no individual selection is needed.", True)
         found, seen, reached_start, file_cap = [], 0, False, False
+        is_bot_source = isinstance(entity, types.User) and bool(entity.bot)
         async for message in self.user.iter_messages(entity, limit=limit, offset_date=end):
             seen += 1
             if start and message.date < start:
                 reached_start = True
                 break
-            item = message_item(message)
+            # In bot chats collect received files, not the user's own uploads.
+            item = None if is_bot_source and getattr(message, "out", False) else message_item(message)
             if item:
                 # Do not silently omit a candidate once the file cap is reached.
                 if len(found) >= self.cfg.max_files:
@@ -441,7 +453,7 @@ class BatchBot:
                 me = await self.user.get_me()
                 name = " ".join(value for value in (getattr(me, "first_name", ""), getattr(me, "last_name", "")) if value) or "Unnamed account"
                 username = "@" + me.username if getattr(me, "username", None) else "No username"
-                return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly groups available to this account can be used. Phone number is not displayed.")
+                return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly group/channel history and bot chat files available to this account can be used. Phone number is not displayed.")
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
                 return await self.say(f"{self.phase}\nSource: {source}\nBatch: {len(self.state['items'])} files\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
@@ -574,9 +586,10 @@ class BatchBot:
             raise SystemExit("The account session must belong to your personal account, not a bot.")
         self.owner = me.id
         await self.bot.start(bot_token=self.cfg.bot_token)
+        bot_me = await self.bot.get_me()
+        self.control_bot_id = bot_me.id
         self.bot.add_event_handler(self.handle_command, events.NewMessage(incoming=True))
         self.bot.add_event_handler(self.handle_callback, events.CallbackQuery())
-        bot_me = await self.bot.get_me()
         self.cleanup_expired()
         print(f"Ready: @{bot_me.username}. Open the bot on Telegram Web or iPhone and tap Start.")
         print(f"Owner-only mode: user ID {self.owner}. No HTTP ports are exposed.")

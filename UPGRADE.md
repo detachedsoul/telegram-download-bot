@@ -1,49 +1,46 @@
-# Update an existing Windows installation to v1.1
+# Update an existing Windows installation to v1.2 — bot-chat sources
 
-This update adds explicit main/archive scanning, search by username, direct group selection, and account diagnostics. It does not claim a confirmed cause for a particular missing group.
+The earlier source list filtered out private chats with other bots. This update adds them as sources, without requiring ownership of the source bot.
 
-1. Stop the bot terminal with **Ctrl+C**.
-2. Extract this ZIP to a **separate folder**.
-3. Copy the extracted **`app` folder** into your existing `telegram-batch-bot` project, choosing **Replace files**. You may copy the new README and tests too.
-4. Keep your existing **`.env`**, **`data`**, and **`.venv`** unchanged. Do not delete your account session or run login again just to apply this update.
-5. In your existing project folder, restart:
+## Install the update without losing your login
+
+1. Stop the existing bot terminal with **Ctrl+C**.
+2. Extract this ZIP into a **separate folder**.
+3. Copy its **`app` folder** into your existing `telegram-batch-bot` project folder and choose **Replace files**.
+4. Keep your existing **`.env`**, **`data`**, and **`.venv`** unchanged. Do not delete the account session or log in again just to update.
+5. Restart in your existing project folder:
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.bot
 ```
 
-6. In your private bot chat:
+## Select the other bot
+
+In your private chat with your control bot:
 
 ```text
 /account
-/sources
-```
-
-Verify the account is the one that belongs to the missing group. Search with `/sources part-of-title` or `/sources username`. Use Next to browse all pages.
-
-If it is still missing, select directly:
-
-```text
-/source @groupusername
-```
-
-For a private group, send `/source` followed by a **current group invite link** to your own bot. The bot checks existing membership; it does not join automatically. Do not send private invite links or credentials to support/public chats.
-
-Once selected:
-
-```text
+/source @OtherBotUsername
 /scan 1000
 /preview
 /zip on
 /save
 ```
 
-Protected sources are now labeled instead of silently hidden, but export remains blocked. Explicit archive scanning and direct selection are improvements, not a guarantee that every Telegram membership can be enumerated. If the problem persists, report the error text and whether `/account` identifies the right account—never send session files, tokens, phone numbers, or private links.
+Replace `@OtherBotUsername` with the username of the bot that has delivered your files. Alternatively, use `/sources` and search or tap its `[Bot]` entry.
 
-## Login safeguard
+`/scan 1000` inspects the latest 1,000 **messages** in that chat and collects all received file attachments in the window. `/scan all` and date ranges also work, subject to safety caps described in README.
 
-The updated login script explicitly requests a personal phone number, rejects bot-token-like input at that prompt, and reports an existing bot account session immediately. Existing correct sessions do not need to be recreated.
+## Scope
+
+- The personal account session reads the other bot's chat history; ownership of the other bot is not required.
+- Files must already have been delivered into that account's chat with the other bot.
+- Outgoing files you uploaded to that bot are excluded.
+- Text-only listings, links, and buttons are not files. Obtain the attachments through the other bot's normal interface first.
+- This tool does not send commands to the other bot, press its buttons, trigger deep links, or bypass access/content protections.
+- The control bot itself is excluded to avoid recursive collection of its outputs; normal private chats with people remain excluded.
+- Existing main/archive discovery and direct group/channel selection are preserved.
 
 ## Verification
 
-44 local automated tests passed. The new paths were tested using mocked Telegram responses, not a live account. An initial Telegram scan with your account is still needed to confirm the missing group can be accessed.
+50 local automated tests passed, including bot discovery, direct bot selection, incoming-only scans, and exclusions for the control bot and ordinary personal chats. Telegram responses are mocked in the tests; live transfer behavior still needs to be verified with your account.

@@ -4,12 +4,12 @@
 
 A private Telegram bot controlled from **Telegram Web or the Telegram iPhone app**, backed by your own Telegram account and a service you run on a computer/server. No file-by-file selection and no need to add the bot to source groups.
 
-> **What it accesses:** file messages in groups/channels your account can read. It cannot detect files already downloaded to your iPhone, Telegram's device cache, or your browser's Downloads folder. It fetches fresh copies from Telegram and sends the renamed results to your private bot chat. It does not rename the originals in the source group.
+> **What it accesses:** file messages in groups/channels and private bot chats your account can read. It cannot detect files already downloaded to your iPhone, Telegram's device cache, or your browser's Downloads folder. It fetches fresh copies from Telegram and sends the renamed results to your private bot chat. It does not rename the originals in the source group.
 
 ## Features
 
-- Choose a group/channel once; collect all file/media messages in a history window.
-- Explicit main + archived chat discovery, title/username search, and direct selection by Telegram link.
+- Choose a group, channel, or another bot’s private chat once; collect its file/media messages in a history window.
+- Explicit main + archived group/channel/bot chat discovery, title/username search, and direct selection by Telegram link.
 - `/account` identifies the personal account being used, without exposing its phone number.
 - Scan the latest N messages, a date range, or history up to a configurable safety cap.
 - Bulk filename patterns, numbering, text replacement, and individual overrides.
@@ -25,7 +25,7 @@ A private Telegram bot controlled from **Telegram Web or the Telegram iPhone app
 - A trusted computer or Linux VPS with **Python 3.11+**, disk space, and internet access. It must stay running while you use the bot. Alternatively, use Docker Compose.
 - Your Telegram **API ID and API hash**, created at [my.telegram.org](https://my.telegram.org) → API development tools. These are not your phone number or bot token.
 - Your own bot token, created by opening **@BotFather** in Telegram and using `/newbot`.
-- The Telegram account that can access your source groups.
+- The personal Telegram account that can access your source groups or the other bot’s chat history.
 
 **Do not send anyone your login code, two-step verification password, `.env`, or session files. Enter credentials only into your own terminal/configuration.** The bot never asks you for login codes in Telegram.
 
@@ -136,7 +136,27 @@ For history scanning:
 /scan all
 ```
 
-`all` means up to `MAX_SCAN_MESSAGES` and `MAX_FILES`. The bot warns when a scan hits a cap; it never promises unlimited history. Use narrower date ranges for very large groups. Each scan replaces the current batch; files are numbered oldest first. Work through different groups by repeating `/sources` and `/scan` after finishing a batch. One batch contains one source group/channel.
+`all` means up to `MAX_SCAN_MESSAGES` and `MAX_FILES`. The bot warns when a scan hits a cap; it never promises unlimited history. Use narrower date ranges for very large groups. Each scan replaces the current batch; files are numbered oldest first. Work through different groups by repeating `/sources` and `/scan` after finishing a batch. One batch contains one source group, channel, or bot chat.
+
+### Files delivered by another bot
+
+You do **not** need to own the source bot. Select it from `/sources` (bot entries have a `[Bot]` label), or use:
+
+```text
+/source @OtherBotUsername
+/scan 1000
+/preview
+/zip on
+/save
+```
+
+This reads **received file attachments already present in your personal account's chat history with that bot**. Outgoing files you uploaded to the bot are not collected. The account session performs the reading; the control bot does not attempt bot-to-bot communication.
+
+- Open/start the other bot yourself in the normal Telegram app if you have not done so, and obtain the files there first.
+- Only actual Telegram attachments are collected. Text listings, website/download links, inline search results not sent to the chat, and files behind buttons are not retrieved automatically.
+- The tool does not press buttons, issue commands, trigger deep-link `start` parameters, or join chats for you. A `t.me/SomeBot?start=...` link selects the bot only; it does not start the linked workflow.
+- Only history visible to the signed-in personal account is available; deleted/expired files and protected content are not bypassed.
+- The tool's own control bot is excluded as a source to prevent recursively collecting outputs. Ordinary private chats with people are also excluded.
 
 ### Bulk rename
 
@@ -220,7 +240,7 @@ All documents are sent automatically. Large output sets can take time due to Tel
 | Command | Purpose |
 |---|---|
 | `/sources [search text]` | List main + archived groups; search title or username |
-| `/source GROUP_LINK` | Select directly by username or group/invite link |
+| `/source LINK_OR_USERNAME` | Select a group, channel, or bot by username/link |
 | `/account` | Identify the signed-in personal account |
 | `/scan [N\|all\|START END]` | Collect all files in a history window |
 | `/pattern PATTERN` | Apply a bulk naming template |
@@ -244,7 +264,7 @@ All documents are sent automatically. Large output sets can take time due to Tel
 - Protected-content groups/channels are labeled but cannot be selected for export; the bot does not bypass content protections, memberships, or deleted/unavailable messages. Only save content you are authorized to save.
 - Source access is rechecked before downloads. If an item becomes unavailable or fails its size check, delivery stops rather than silently omitting it. This is not a continuous mirror or a backup guarantee.
 - The bot does not track which Telegram files you downloaded on another device. Repeating `/save` downloads and sends the full current batch again. Automatic resume/deduplication between runs is not implemented.
-- One active operation and one source per batch. No scheduler, permanent auto-watch, link downloader, or public multi-user access is included.
+- One active operation and one source per batch; bot commands/buttons are not automated. No scheduler, permanent auto-watch, link downloader, or public multi-user access is included.
 - Settings and the filename plan persist in `data/state.json`. **The account session in `data/account.session` gives access to your account.** The bot session, `.env`, and whole data directory must remain private. Never commit or upload them. Encryption at rest is the host's responsibility.
 - Successful working files are deleted immediately. Failed/cancelled working files are retained for inspection and removed by hourly housekeeping after `KEEP_HOURS` (default 24), or at startup/before the next save. While running, removal can be up to one housekeeping interval later; while stopped, cleanup waits until restart. `/clear` removes local batch files immediately when idle. Failed jobs are not resumed automatically.
 - `/clear` does not delete the account session, settings, source messages, or outputs already sent to Telegram. Files sent into a bot chat are additional copies stored by Telegram; these are **not end-to-end encrypted secret-chat messages**.
@@ -280,7 +300,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q app tests
 ```
 
-The 44-test suite covers main/archive discovery, deduplication, username search, account identification, direct link selection, membership/protection checks, no-auto-join behavior, filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
+The 50-test suite covers bot chat discovery and direct selection, incoming-only bot-file scanning, control-bot exclusion, personal-chat exclusion, main/archive discovery, deduplication, username search, account identification, direct link selection, membership/protection checks, no-auto-join behavior, filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
 
 **Verification scope:** automated local tests use mocked Telegram transfers. No live account sign-in, real group scan, real Telegram upload, Docker build, or iPhone UI test is claimed. Test with a small non-sensitive group and a few files before a large batch.
 
