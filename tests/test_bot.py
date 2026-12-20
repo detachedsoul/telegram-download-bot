@@ -18,6 +18,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.app.owner = 12345
         self.default_delivery = self.app.state['delivery']
         self.app.state['delivery'] = 'telegram' 
+        self.app.lan.on_validate = AsyncMock()  # Separate tests exercise batched live metadata validation.
         self.original_user, self.original_bot = self.app.user, self.app.bot
         self.uploaded_parts = {}
         async def accept_part(request):
@@ -560,7 +561,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             job = next(iter(self.app.lan.jobs.values()))
             self.assertEqual(self.app.ledger.count(self.app.owner), 0)
             self.app.user.get_messages.assert_not_awaited()  # issuing the link fetches no files
-            with patch('pathlib.Path.open', side_effect=AssertionError('No media files on disk')):
+            with patch('tempfile.mkdtemp', side_effect=AssertionError('No media directories')):
                 response = await client.get('/download/' + job.token)
                 payload = await response.read()
             self.assertEqual(response.status, 200)
@@ -732,6 +733,144 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
             self.assertEqual(self.app.ledger.count(self.app.owner), 1)
             self.app.bot.send_file.assert_not_awaited()
+        finally:
+            await client.close()
+
+    async def test_lan_source_validation_checks_all_member_metadata(self):
+        from app.streaming import Member
+        self.app.state['items'][0]['media_key'] = 'document:111'
+        self.app.state['items'][1]['media_key'] = 'document:222'
+        messages = [SimpleNamespace(id=1, file=SimpleNamespace(size=3), document=SimpleNamespace(id=111), noforwards=False),
+                    SimpleNamespace(id=2, file=SimpleNamespace(size=3), document=SimpleNamespace(id=222), noforwards=False)]
+        self.app.user.get_messages = AsyncMock(return_value=messages)
+        job = SimpleNamespace(source_id=-100123, members=[Member(item, item.original) for item in self.app.items()], entity=None)
+        await self.app.lan_validate(job)
+        self.app.user.get_messages.assert_awaited_once_with(job.entity, ids=[1,2])
+
+    async def test_lan_source_change_blocks_resume_before_reading(self):
+        from app.streaming import Member
+        item = self.app.items()[0]
+        item.media_key = 'document:111'
+        self.app.user.get_messages = AsyncMock(return_value=[SimpleNamespace(id=1, file=SimpleNamespace(size=3),
+            document=SimpleNamespace(id=999), noforwards=False)])
+        job = SimpleNamespace(source_id=-100123, members=[Member(item, item.original)], entity=None)
+        with self.assertRaisesRegex(ValueError, 'Resume refused'):
+            await self.app.lan_validate(job)
+
+    async def test_lan_missing_member_blocks_resume(self):
+        from app.streaming import Member
+        self.app.user.get_messages = AsyncMock(return_value=[None])
+        item = self.app.items()[0]
+        item.media_key = 'document:111'
+        job = SimpleNamespace(source_id=-100123, members=[Member(item, 'one.pdf')], entity=None)
+        with self.assertRaisesRegex(ValueError, 'unavailable/protected'):
+            await self.app.lan_validate(job)
+
+    async def test_lan_source_protection_blocks_resume(self):
+        self.app.user.get_entity.return_value = SimpleNamespace(noforwards=True)
+        with self.assertRaisesRegex(ValueError, 'protected'):
+            await self.app.lan_validate(SimpleNamespace(source_id=-100123, entity=None))
+        self.app.user.get_messages.assert_not_awaited()
+
+    async def test_telegram_source_reader_starts_at_requested_resume_offset(self):
+        from app.streaming import Member, PART_SIZE
+        item = Item(1, 'large.mkv', PART_SIZE+3, '2026-12-11')
+        calls = []
+        class Download:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            def __aiter__(self):
+                async def chunks():
+                    yield b'abc'
+                return chunks()
+        def download(*args, **kwargs):
+            calls.append(kwargs)
+            return Download()
+        self.app.user.iter_download = download
+        value = b''.join([chunk async for chunk in self.app.read_member(object(), Member(item, item.original),
+                            1, 1, offset=PART_SIZE)])
+        self.assertEqual(value, b'abc')
+        self.assertEqual(calls[0]['offset'], PART_SIZE)
+        self.assertEqual(calls[0]['file_size'], PART_SIZE+3)
+
+    async def test_lan_metadata_validation_batches_more_than_100_messages(self):
+        from app.streaming import Member
+        members = [Member(Item(n, f'{n}.pdf', 3, '2026-12-11', f'document:{n}'), f'{n}.pdf') for n in range(1, 206)]
+        async def get(entity, ids):
+            return [SimpleNamespace(id=n, file=SimpleNamespace(size=3), document=SimpleNamespace(id=n), noforwards=False) for n in ids]
+        self.app.user.get_messages = AsyncMock(side_effect=get)
+        await self.app.lan_validate(SimpleNamespace(source_id=-100123, members=members, entity=None))
+        self.assertEqual(self.app.user.get_messages.await_count, 3)
+
+    async def test_resume_refuses_legacy_item_without_stable_media_identity(self):
+        from app.streaming import Member
+        self.app.user.get_messages = AsyncMock(return_value=[SimpleNamespace(id=1, file=SimpleNamespace(size=3),
+            document=SimpleNamespace(id=111), noforwards=False)])
+        job = SimpleNamespace(source_id=-100123, members=[Member(self.app.items()[0], 'one.pdf')], entity=None)
+        with self.assertRaisesRegex(ValueError, 'no stable Telegram media identity'):
+            await self.app.lan_validate(job)
+
+    async def test_production_lan_callbacks_resume_selected_zip_without_telegram_upload(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from app.streaming import PART_SIZE
+        data = b'episode-content-'*(400000)
+        self.app.state['items'] = [Item(1, 'naruto_episode_10.mkv', len(data), '2026-12-11', 'document:111').to_dict()]
+        self.app.state['pattern'] = '{stem}{ext}'
+        self.app.state['delivery'] = 'wifi'
+        self.app.lan.on_validate = self.app.lan_validate  # Real production validator, not the fixture mock.
+        message = SimpleNamespace(id=1, file=SimpleNamespace(size=len(data)), noforwards=False,
+                                  document=SimpleNamespace(id=111), media='actual-mock-media')
+        async def messages(entity, ids):
+            return [message] if isinstance(ids, list) else message
+        self.app.user.get_messages = AsyncMock(side_effect=messages)
+        offsets = []
+        class Download:
+            def __init__(self, offset):
+                self.offset = offset
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            def __aiter__(self):
+                async def chunks():
+                    for index in range(self.offset, len(data), PART_SIZE):
+                        yield data[index:index+PART_SIZE]
+                return chunks()
+        def download(media, **kwargs):
+            offsets.append(kwargs['offset'])
+            return Download(kwargs['offset'])
+        self.app.user.iter_download = download
+        self.app.lan.ready = True
+        object.__setattr__(self.app.cfg, 'lan_base_url', 'http://192.168.1.2:8765')
+        # The fixture's small byte caps are not representative of this payload.
+        object.__setattr__(self.app.cfg, 'max_file_bytes', 10*1024**2)
+        await self.app.command(self.event('/prefix "naruto_episode_" | "naruto episode "'))
+        await self.app.create_wifi_link()
+        job = next(iter(self.app.lan.jobs.values()))
+        client = TestClient(TestServer(self.app.lan.app))
+        await client.start_server()
+        try:
+            split = 5*1024**2+71
+            response = await client.get('/download/'+job.token, headers={'Range':f'bytes=0-{split-1}'})
+            first = await response.read()
+            self.assertEqual(self.app.ledger.count(self.app.owner), 0)
+            offsets.clear()
+            response = await client.get('/download/'+job.token,
+                headers={'Range':f'bytes={split}-', 'If-Range':response.headers['ETag']})
+            suffix = await response.read()
+            self.assertEqual(response.status, 206)
+            self.assertEqual(offsets, [4*1024**2])
+            await asyncio.sleep(0)
+            self.assertEqual(self.app.ledger.count(self.app.owner), 1)
+            with zipfile.ZipFile(io.BytesIO(first+suffix)) as archive:
+                self.assertEqual(archive.namelist(), ['naruto episode 10.mkv'])
+                self.assertEqual(archive.read(archive.namelist()[0]), data)
+                self.assertIsNone(archive.testzip())
+            self.app.bot.assert_not_awaited()
+            self.app.bot.send_file.assert_not_awaited()
+            self.assertEqual(list(self.app.work_root.iterdir()), [])
         finally:
             await client.close()
 

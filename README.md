@@ -1,4 +1,4 @@
-# Telegram Batch Desk · v1.7
+# Telegram Batch Desk · v1.8
 
 **Select files through your private Telegram bot. Receive one ZIP directly over local Wi-Fi. No complete ZIP or source files stored on the laptop.**
 
@@ -12,8 +12,8 @@ The laptop fetches the original attachments once, applies filename patterns insi
 
 - For an existing installation, follow **UPGRADE.md**. Replace the entire `app` folder. If upgrading from before v1.6, also install the updated requirements (including `aiohttp`). Set `LAN_LINK_MINUTES=0` in your existing `.env` for no automatic link expiry.
 - Both devices must be mutually reachable on **trusted shared Wi-Fi**. Guest/client isolation, VPNs, and Windows firewall settings can block it. Matching network names alone is not proof of connectivity.
-- No application-created media files or complete in-RAM archive. Small login sessions, settings, cached entity data, and receipt databases remain on disk. Python/the OS still need ordinary system resources; OS paging is outside the application's control.
-- Safari controls saving on the iPhone. Tap the private link and Download ZIP. A browser confirmation may be required. Select **On My iPhone** in Safari's download settings to avoid an iCloud Drive upload if you want local-only storage. The bot cannot silently change device settings or grant permissions.
+- No application-created media files or complete in-RAM archive. Small login sessions, settings, cached entity data, receipt databases, and resumable ZIP checkpoints remain on disk. Python/the OS still need ordinary system resources; OS paging is outside the application's control.
+- **Chrome is supported as your receiving browser.** Open the direct download link in Chrome, not Telegram’s in-app preview. Chrome/iOS controls saving, partial-file retention, and its Resume/Retry UI; a default-browser setting alone does not guarantee resumability. The bot cannot silently change device settings, force permanent saving, or force Chrome to retain a partial file.
 - HTTP bearer links are for trusted private LANs, not public hosting. Anyone who obtains a valid link and can reach the service can download that batch. Never port-forward, tunnel, or publicly proxy it.
 
 ## Features
@@ -26,6 +26,7 @@ The laptop fetches the original attachments once, applies filename patterns insi
 - One standard streaming ZIP per batch, bounded content buffers, size/CRC checks, persistent reusable links, and one active operation.
 - `/select 1-10,14,20-25` chooses specific queue files. `/prefix` changes only a matching filename start; quoted `/replace` supports exact spaces.
 - Saved links retain their selected files/names across later edits and service restarts. Revoke explicitly with `/revokelinks`.
+- **HTTP resume for Wi-Fi ZIPs:** stable ETag, HEAD metadata, single byte ranges (206), source offset reads, and persisted CRC checkpoints. A receiving download manager must actually request resume.
 - Source messages/files are never edited/deleted. Content protections are not bypassed.
 - Optional explicit `/delivery telegram` fallback preserves the previous stream-upload workflow, but uses more internet data. There is no automatic fallback.
 
@@ -122,7 +123,7 @@ Only run **one service process** per data directory/session. This code does not 
 
 ## Verify your phone can reach Windows
 
-Keep the bot running. Join the same Wi-Fi on iPhone and open **Safari**:
+Keep the bot running. Join the same Wi-Fi on iPhone and open **Chrome**:
 
 ```text
 http://YOUR_LAPTOP_WIFI_IPV4:8765/health
@@ -170,7 +171,7 @@ Protected sources are shown but not exportable. The control bot itself and ordin
 /downloadall
 ```
 
-Confirm **Create Wi-Fi ZIP link**. Open the returned **direct ZIP download** link in Safari to start a browser download (Safari may prompt), or use the accompanying landing-page link and tap **Download ZIP over Wi-Fi**. Creating or previewing the page fetches no source files; the download button begins the transfer. Keep the laptop and Wi-Fi connected until it finishes.
+Confirm **Create Wi-Fi ZIP link**. Open the returned **direct ZIP download** link in Chrome to start a browser download (Chrome/iOS may prompt), or use the accompanying landing-page link and tap **Download ZIP over Wi-Fi**. Creating or previewing the page fetches no source files; the download button begins the transfer. Keep the laptop and Wi-Fi connected until it finishes.
 
 `/downloadall` scans history up to safety caps and creates a new queue. Numeric/date variants:
 
@@ -198,7 +199,7 @@ Files are oldest first **within the collected window**. Capped history is read n
 
 ### 4 · Save on iPhone
 
-Check Safari's Downloads and Files. The receiving browser chooses where to save and may prompt. For local-only storage, look for **Downloads → On My iPhone** in Safari settings (placement varies by iOS version). iCloud Drive may upload another cloud copy if chosen. The bot cannot configure auto-saving on the device; the link starts a normal browser download after your tap.
+Check Chrome’s Downloads and Files. Chrome/iOS chooses the destination and may prompt. Choose local **On My iPhone** storage where the save/share picker offers it if you want to avoid an iCloud Drive upload. Keep the browser in the foreground and the laptop awake during large transfers; iOS can suspend browser work. The bot cannot configure auto-saving on the device.
 
 ## Renaming and preview
 
@@ -240,7 +241,7 @@ Recommended workflow:
 /save
 ```
 
-Confirm **Create Wi-Fi ZIP link**, then open the **direct ZIP download** URL in Safari. The selected renamed files are packaged **together in one ZIP**. Wi-Fi mode is the default; `/delivery wifi` explicitly selects it if you previously used Telegram delivery.
+Confirm **Create Wi-Fi ZIP link**, then open the **direct ZIP download** URL in Chrome. The selected renamed files are packaged **together in one ZIP**. Wi-Fi mode is the default; `/delivery wifi` explicitly selects it if you previously used Telegram delivery.
 
 `/pattern {stem}{ext}` first restores original filenames for bulk text editing (without the default chat/sequence prefix). It resets individual overrides, so do it **before** custom edits. `/prefix` then modifies only matching starts:
 
@@ -269,6 +270,31 @@ Selection details:
 - Creating a link freezes that selection and filenames. To change an already-created ZIP's names, create **a new link** after editing. Existing links remain usable with their original names.
 - Renaming source files is not required: names are written as the ZIP member names before the ZIP is streamed. Source messages stay unchanged.
 
+## Resume interrupted Wi-Fi ZIP downloads (Chrome on iPhone)
+
+The server now accepts **single HTTP byte-range requests** for a saved ZIP link, with `Accept-Ranges: bytes`, exact `Content-Range`, stable ETag, and standard `206 Partial Content`. A matching `If-Range` keeps the response tied to the same immutable ZIP layout. An unmatched validator returns the full archive instead of appending different bytes.
+
+### What to do in Chrome
+
+1. Open the ZIP’s **direct download URL in Chrome**. If Telegram opens an embedded preview, choose Open in Chrome where offered or copy/paste the URL into Chrome.
+2. If interrupted, **keep the partial download**. In Chrome’s Downloads list, use **Resume/Retry if offered** (location/name varies by version).
+3. Keep the same link, Windows data directory, Wi-Fi IP/port, selected-source access, and partial file. Wait for any old active transfer to stop; `/status` reports activity and `/cancel` stops one if necessary.
+4. Do not create a different ZIP link or delete the partial file when trying to resume the existing download. Different links use different validators even if the selection looks similar.
+
+**Browser boundary:** server resume support does not guarantee Chrome on every iOS version preserves a partial file or exposes Resume. A Retry button may start over; simply opening the link again can also create a new full download. If Chrome discarded the partial data or only offers a new download, the server cannot reconstruct the missing local prefix for it. Keep Chrome foregrounded and the laptop awake for the best chance of an uninterrupted transfer. Chrome/iPhone UI and background behavior have not been verified here; no forced/automatic mobile resume is claimed.
+
+### How the laptop avoids re-downloading everything
+
+- ZIP names, order, headers, timestamps, and offsets are deterministic for the saved link. The format stays byte-identical to the v1.7 ZIP layout.
+- During streaming, small CRC/offset checkpoints are saved every **4 MiB** of source data and at each file’s end. They live in `data/zip-checkpoints/` as metadata-only JSON; **no source bytes, ZIP parts, or full media cache are stored**.
+- On normal sequential resume, finished earlier files can use their saved final CRC without downloading those files again. The interrupted file resumes from the last checkpoint at/before the requested position, replaying less than about 4 MiB plus a 512 KiB source chunk to reconstruct ZIP state. Only the requested missing ZIP bytes are sent to the phone.
+- HTTP ranges can address headers, file contents, descriptors, central directory, and trailer—not just file boundaries. The generated suffix is tested against the original ZIP bytes.
+- A first-ever arbitrary seek, a pre-v1.8 partial download, missing checkpoints, or a checkpoint lost to an abrupt process/power failure may require fetching more earlier source bytes to reconstruct CRC metadata. The phone can still receive just the requested range, but laptop internet usage may be higher. It is not a zero-replay or zero-additional-data guarantee.
+- Checkpoint metadata survives restarts if the data directory remains. Do not delete `wifi-links.json` or `zip-checkpoints/` when resuming. `/purgetemp` does not delete them; `/revokelinks` deliberately deletes saved links and their resume checkpoints.
+- Before a response body starts, the service rechecks the selected source message/media identities and sizes, including files skipped with checkpoints. Changed, unavailable, or protected attachments are rejected rather than mixed into the existing ZIP. Legacy snapshots missing a stable media identity require a fresh scan/link; do not append new unverified content to old partials.
+- Resume applies to **Wi-Fi browser delivery**, not the optional `/delivery telegram` upload pipeline. Only one active transfer and one range per request are supported; parallel/multipart download-manager requests are not supported.
+- There is no new short timeout: default `LAN_LINK_MINUTES=0` remains no automatic expiry. An optional positive expiry only checks when each request starts, never cuts off an active response.
+
 ## Sources that are other bots
 
 Ownership is not required. The **personal account** reads received actual attachments in its chat with that bot. Outgoing uploads are excluded. Text lists, external links, inline results not delivered to the chat, and files behind buttons are not automatically retrieved. Obtain attachments through the other bot first. The service does not press its buttons, send commands, trigger deep-link parameters, or bypass protections/deleted/expired/inaccessible content.
@@ -276,14 +302,14 @@ Ownership is not required. The **personal account** reads received actual attach
 ## Receipts, links, retries, and safety
 
 - `/skipdone on` (default) skips recorded source items; `/history` shows receipt counts from `data/delivered.sqlite3`.
-- In Wi-Fi mode, a receipt means the server finished writing the ZIP response. It cannot prove Safari permanently saved/extracted the file. If a late client/storage failure occurred, reuse the saved link for a deliberate re-download. Existing links bypass skip-completed filtering because they represent fixed downloadable snapshots; new queues/jobs still honor it.
+- In Wi-Fi mode, a receipt means the server finished writing the ZIP response. It cannot prove Chrome/iOS permanently saved/extracted the file. If a late client/storage failure occurred, reuse the saved link for a deliberate re-download. Existing links bypass skip-completed filtering because they represent fixed downloadable snapshots; new queues/jobs still honor it.
 - In Telegram mode, receipts are written after successful output-message sends.
-- Failed/incomplete server streams are not recorded. Retries use the same persistent link but restart the ZIP from the beginning; there is no range/byte resume. Discard partial client files. A new transfer fetches source bytes from Telegram again because there is no stored archive cache. A crash at the send/receipt boundary can cause duplicates; exactly-once device storage is not guaranteed.
+- Incomplete streams do not mark an entire batch complete. A resumed tail marks completion only when server-written range coverage spans the archive; a suffix probe alone is not full delivery. Server-side coverage is still not proof of permanent device storage. A hard crash can lose the latest coverage update, causing a successfully resumed batch to remain pending in new jobs. Exactly-once device storage is not guaranteed.
 - Receipt identities are account + source + message + media, not checksums across different messages/chats. Reposts may count as new. Manual device downloads and pre-v1.3 runs are unknown.
 - New ZIP links have **no automatic expiry by default** (`LAN_LINK_MINUTES=0`) and can be reused. A positive value enables an optional start window in minutes. Expiry is checked only when a download starts, never to terminate an active transfer.
 - Link metadata lives in `data/wifi-links.json` (only item/name/token metadata, no file bytes). Keep it private and preserve it during updates. Links survive process restarts and queue/source/naming changes. Keep the laptop address/port stable for the original URLs to remain reachable. Old in-memory v1.6 links are not migrated; create new links once after updating.
 - `/revokelinks` permanently revokes **all** saved links without clearing the queue, names, sessions, or receipts. `/clear` clears the queue **but does not revoke ZIP links**. `/cancel` stops the active stream; it leaves saved links usable for retry. Stop the service to make all links temporarily unreachable.
-- A direct `/download/TOKEN` link starts a browser download when opened; a `/batch/TOKEN` landing page offers a download button. Browser prompts may still be required. HEAD inspection does not trigger a transfer; range requests are rejected. Reopening a direct link intentionally re-downloads its entire fixed ZIP, even after completion.
+- A direct `/download/TOKEN` link starts a browser download when opened; a `/batch/TOKEN` landing page offers a download button. Browser prompts may still be required. HEAD inspection reports length/ETag/range support without fetching file bytes. Single ranges are supported; multiple ranges and simultaneous transfers are not. Reopening a direct link intentionally re-downloads its entire fixed ZIP, even after completion.
 - The laptop must be running, the data folder retained, the same personal account authorized, source messages still available, and both devices reachable on trusted LAN. Persistent links are not hosted permanent copies. Optional expiry or manual revocation can also make them unavailable.
 - Only one active operation is allowed. Multiple links may exist, but simultaneous ZIP transfers are blocked. Keeping links means their small metadata file grows over time; `/revokelinks` removes all records. The bot is owner-only, but anyone on the LAN with a saved link can use it—keep links private.
 - The local server checks actual TCP peer addresses (private IPv4/loopback), ignores forwarded headers, serves no project/session files, and disables ordinary access logs. These protections do **not** make public proxying safe. Do not port-forward, tunnel, or reverse-proxy it.
@@ -330,9 +356,9 @@ Ownership is not required. The **personal account** reads received actual attach
 
 ## Troubleshooting
 
-**Local page won't open:** first test the `/health` URL in Safari. Use the laptop's real Wi-Fi IPv4, private-network firewall access, no guest isolation/VPN interference, and keep the service running. Never disable the firewall or expose the service publicly as a workaround.
+**Local page won't open:** first test the `/health` URL in Chrome. Use the laptop's real Wi-Fi IPv4, private-network firewall access, no guest isolation/VPN interference, and keep the service running. Never disable the firewall or expose the service publicly as a workaround.
 
-**Old short-expiry links:** update, set `LAN_LINK_MINUTES=0` in your actual `.env`, restart, and create a new link. Persistent v1.7 links are stored on disk; old v1.6 in-memory links cannot survive the upgrade. If revoked or source content is gone, a link cannot be used. Failed streams can retry the same persistent link from the beginning.
+**Old short-expiry links:** update, set `LAN_LINK_MINUTES=0` in your actual `.env`, restart, and create a new link. Persistent v1.8 links are stored on disk; old v1.6 in-memory links cannot survive the upgrade. If revoked or source content is gone, a link cannot be used. On interruption, keep the same partial Chrome download and use Resume/Retry if available. The same URL supports HTTP ranges; starting a new download may still begin at zero.
 
 **Port already in use:** stop old bot instances. If changing LAN_PORT, update the URL and firewall rule to match, then restart.
 
@@ -351,14 +377,15 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 python -m compileall -q app tests
 ```
 
-143 local tests passed at packaging, including loopback HTTP ZIP downloads, persistent/reusable/revoked links and restart recovery, prefix/quoted-space edits, file selection, expiry-at-start-only checks, peer checks, no Telegram media upload in Wi-Fi mode, no application media-file writes, receipt/queue behavior, naming, ZIP integrity, and bounded-memory upload tests. Telegram account traffic is mocked. A synthetic 64 MiB generator/uploader test checks under 8 MiB traced Python allocations; this is not whole-process RSS/live-network benchmarking.
+176 local tests passed at packaging, including an intentionally interrupted loopback HTTP ZIP download resumed via Range into a valid archive, checkpoint/restart recovery, range boundaries, stable validators, source identity checks, and loopback HTTP ZIP downloads, persistent/reusable/revoked links and restart recovery, prefix/quoted-space edits, file selection, expiry-at-start-only checks, peer checks, no Telegram media upload in Wi-Fi mode, no application media-file writes, receipt/queue behavior, naming, ZIP integrity, and bounded-memory upload tests. Telegram account traffic is mocked. Synthetic 64 MiB resumable generator and optional uploader tests each check under 8 MiB traced Python allocations; this is not whole-process RSS/live-network benchmarking.
 
-**Not verified here:** actual Windows firewall/router/iPhone Safari behavior, real Telegram transfers, Docker build/LAN publication, or permanent device saving. Try one small non-sensitive file first.
+**Not verified here:** actual Windows firewall/router/iPhone Chrome resume UI or background behavior, real Telegram transfers, Docker build/LAN publication, or permanent device saving. Try one small non-sensitive file first.
 
 ```text
 app/bot.py       Telegram commands, queue, account reads, delivery orchestration
 app/lan.py       Private-LAN bearer links, mobile page, HTTP ZIP stream
-app/streaming.py Bounded-buffer ZIP and optional MTProto upload
+app/streaming.py Original ZIP layout and optional MTProto upload
+app/resume.py    Deterministic ZIP ranges and small persistent CRC checkpoints
 app/core.py      Safe names, patterns, item/media identity
 app/ledger.py    Durable SQLite receipts
 app/config.py    Environment settings and caps

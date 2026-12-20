@@ -14,6 +14,7 @@ from urllib.parse import quote, urlparse
 from aiohttp import web
 from .streaming import Member, stream_zip, zip_size
 from .core import Item
+from .resume import Checkpoints, parse_range, zip_range
 
 NETWORKS = tuple(ipaddress.ip_network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
@@ -65,15 +66,18 @@ class LanJob:
 
 
 class LanServer:
-    def __init__(self, on_start, reader, on_progress, on_complete, on_failure, ttl_seconds=0, storage_path=None):
+    def __init__(self, on_start, reader, on_progress, on_complete, on_failure, ttl_seconds=0, storage_path=None, on_validate=None, on_partial=None):
         self.on_start = on_start
         self.reader = reader
         self.on_progress = on_progress
         self.on_complete = on_complete
         self.on_failure = on_failure
         self.ttl_seconds = ttl_seconds
+        self.on_validate = on_validate
+        self.on_partial = on_partial
         self.jobs = {}
         self.storage_path = Path(storage_path) if storage_path else None
+        self.checkpoints = Checkpoints(self.storage_path.parent / 'zip-checkpoints' if self.storage_path else None)
         if self.storage_path and self.storage_path.exists():
             for record in json.loads(self.storage_path.read_text(encoding="utf-8")):
                 record["members"] = [Member(Item(**member["item"]), member["name"]) for member in record["members"]]
@@ -84,7 +88,7 @@ class LanServer:
         self.runner = None
         self.app = web.Application(client_max_size=1024)
         self.app.add_routes([web.get('/health', self.health), web.get('/batch/{token}', self.landing),
-                             web.get('/download/{token}', self.download, allow_head=False)])
+                             web.get('/download/{token}', self.download)])
 
     def persist(self):
         if not self.storage_path:
@@ -102,6 +106,7 @@ class LanServer:
 
     def invalidate(self):
         self.jobs.clear()
+        self.checkpoints.clear()
         self.persist()
 
     @property
@@ -163,54 +168,95 @@ class LanServer:
 <p class="name">{html.escape(job.name)}</p><p>{len(job.members)} file(s) · {mib:.1f} MiB · Streaming from your computer. The complete ZIP is not stored there.</p>
 <a href="/download/{job.token}" download>Download ZIP over Wi-Fi</a>
 <p>Keep your computer running and both devices on the same trusted Wi-Fi. {lifetime}</p>
-<footer>On iPhone, open in Safari. Check Safari's Downloads, then open or save the ZIP in Files. Safari may use iCloud Drive depending on your download settings; choose On My iPhone for local-only storage. Interrupted transfers can retry this same link from the beginning. Never share this private link.</footer></main></html>'''
+<footer>On iPhone, open this link in Chrome (your normal browser), not a Telegram in-app preview. Check Chrome’s Downloads and use its Resume/Retry control if offered. The server supports resuming via HTTP byte ranges; reopening a link can start a new download instead. Keep the same partial download and link. Chrome/iOS controls saving and whether it can resume. Never share this private link.</footer></main></html>'''
         return web.Response(text=page, content_type='text/html', headers={
             'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
             'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"})
 
     async def download(self, request):
         job = self.lookup(request)
-        if 'Range' in request.headers:
-            raise web.HTTPRequestRangeNotSatisfiable(text="Streaming downloads cannot resume. Retry the same link as a new full download (discard partial copies).")
+        total = zip_size(job.members)
+        # Token identifies an immutable member/name/layout snapshot. Format v1 is
+        # byte-identical to old v1.7 archives; source identities are revalidated.
+        etag = f'"zip-v1-{job.token}"'
+        headers = {
+            'Content-Type': 'application/zip', 'Content-Length': str(total),
+            'Content-Disposition': f"attachment; filename=\"batch.zip\"; filename*=UTF-8''{quote(job.name, safe='')}",
+            'Cache-Control': 'private, no-cache', 'Referrer-Policy': 'no-referrer',
+            'X-Content-Type-Options': 'nosniff', 'Accept-Ranges': 'bytes', 'ETag': etag}
+        if request.method == 'HEAD':
+            return web.Response(headers=headers)
+        first, last = 0, total-1
+        partial = False
+        range_header = request.headers.get('Range')
+        # Unknown/weak/date If-Range validators conservatively return the full ZIP.
+        if range_header and request.headers.get('If-Range', etag) == etag:
+            try:
+                first, last = parse_range(range_header, total)
+            except ValueError:
+                raise web.HTTPRequestRangeNotSatisfiable(text='Invalid/unsatisfiable single byte range.',
+                    headers={'Content-Range': f'bytes */{total}', 'Accept-Ranges': 'bytes', 'ETag': etag})
+            partial = True
+            headers['Content-Range'] = f'bytes {first}-{last}/{total}'
+            headers['Content-Length'] = str(last-first+1)
         if job.active:
             raise web.HTTPConflict(text="This ZIP is already being transferred. Wait or cancel the active download.")
         job.active = True
         job.completed = False
         job.entity = None
+        started = False
         try:
-            await self.on_start(job)  # Atomically reserve the bot's one active operation.
+            await self.on_start(job)
+            started = True
+            if self.on_validate:
+                await self.on_validate(job)  # Reject changed/unavailable sources before ZIP headers.
         except BaseException as exc:
             job.active = False
+            if started and self.on_failure:
+                await self.on_failure(job)
             if isinstance(exc, ValueError):
                 raise web.HTTPConflict(text=str(exc))
             raise
         job.used = True
-        total = zip_size(job.members)
-        response = web.StreamResponse(headers={
-            'Content-Type': 'application/zip', 'Content-Length': str(total),
-            'Content-Disposition': f"attachment; filename=\"batch.zip\"; filename*=UTF-8''{quote(job.name, safe='')}",
-            'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
-            'Accept-Ranges': 'none'})
+        response = web.StreamResponse(status=206 if partial else 200, headers=headers)
         sent = 0
         iterator = None
         try:
             await response.prepare(request)
-            iterator = stream_zip(job.members, lambda member: self.reader(job, member))
+            iterator = zip_range(job.members, lambda member, offset: self.reader(job, member, offset),
+                                 self.checkpoints, job.token, first, last)
             async for chunk in iterator:
-                await response.write(chunk)  # Backpressure: do not accumulate the full response.
+                await response.write(chunk)
                 sent += len(chunk)
-                await self.on_progress(job, sent, total)
+                await self.on_progress(job, first+sent, total)
+            if sent != last-first+1:
+                raise ValueError('ZIP range length verification failed.')
             await response.write_eof()
-            await self.on_complete(job)
+            self.checkpoints.record_written(job.token, first, first+sent-1)
+            # A suffix probe alone must not mark an entire batch complete. The
+            # server must have written all archive positions, possibly in ranges.
+            if last == total-1 and self.checkpoints.covered(job.token, total):
+                await self.on_complete(job)
+            elif self.on_partial:
+                await self.on_partial(job)
             return response
-        except BaseException:
+        except BaseException as exc:
             if request.transport:
-                request.transport.close()  # Never append an error message to a partial ZIP.
+                request.transport.close()
             if iterator is not None:
                 await iterator.aclose()
                 iterator = None
+            # Written bytes are not proof of disk saving/client receipt. They only
+            # support conservative server-side coverage tracking for skip receipts.
+            self.checkpoints.record_written(job.token, first, first+sent-1)
             if not job.completed:
                 await self.on_failure(job)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            # Headers were already sent: a closed/truncated HTTP body tells the
+            # browser this is resumable, without logging private bearer URLs.
+            if response.prepared:
+                return response
             raise
         finally:
             job.active = False

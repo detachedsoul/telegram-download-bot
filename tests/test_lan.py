@@ -38,8 +38,8 @@ class AddressTests(unittest.TestCase):
 
 class LanHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        async def reader(job, member):
-            yield b'hello'
+        async def reader(job, member, offset=0):
+            yield b'hello'[offset:]
         self.started, self.progress, self.complete, self.failed = AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()
         self.lan = LanServer(self.started, reader, self.progress, self.complete, self.failed)
         self.client = TestClient(TestServer(self.lan.app))
@@ -104,14 +104,17 @@ class LanHTTPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_head_request_does_not_trigger_download(self):
         response = await self.client.head('/download/' + self.job.token)
-        self.assertEqual(response.status, 405)
+        self.assertEqual(response.status, 200)
         self.started.assert_not_awaited()
         self.assertFalse(self.job.used)
 
-    async def test_partial_range_is_not_supported_or_consumed(self):
+    async def test_partial_range_returns_exact_requested_bytes(self):
+        full = await self.client.get('/download/' + self.job.token)
+        expected = await full.read()
         response = await self.client.get('/download/' + self.job.token, headers={'Range':'bytes=100-'})
-        self.assertEqual(response.status, 416)
-        self.assertFalse(self.job.used)
+        self.assertEqual(response.status, 206)
+        self.assertEqual(await response.read(), expected[100:])
+        self.assertEqual(response.headers['Content-Range'], f'bytes 100-{len(expected)-1}/{len(expected)}')
 
     async def test_public_peers_and_forwarded_header_spoofing_rejected(self):
         request = SimpleNamespace(remote='8.8.8.8', headers={'X-Forwarded-For':'192.168.1.2'})
@@ -167,9 +170,9 @@ class PersistentLinkTests(unittest.IsolatedAsyncioTestCase):
     async def test_expiry_only_checked_before_start_not_during_stream(self):
         args = (AsyncMock(), None, AsyncMock(), AsyncMock(), AsyncMock())
         lan = None
-        async def reader(job, member):
+        async def reader(job, member, offset=0):
             job.expires = time.time()-1  # Simulate expiring after transfer started.
-            yield b'abc'
+            yield b'abc'[offset:]
         lan = LanServer(args[0], reader, args[2], args[3], args[4], ttl_seconds=60)
         client = TestClient(TestServer(lan.app))
         await client.start_server()
@@ -188,3 +191,150 @@ class PersistentLinkTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ResumeHTTPTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name)/'wifi-links.json'
+        self.data = b''.join(bytes([i % 251])*65536 for i in range(32))
+        self.members = [Member(Item(1, 'Episode 10.mkv', len(self.data), '2026-12-11', 'document:123'), 'Episode 10.mkv')]
+        self.offsets = []
+        async def reader(job, member, offset):
+            self.offsets.append(offset)
+            from app.streaming import PART_SIZE
+            for index in range(offset, len(self.data), PART_SIZE):
+                yield self.data[index:index+PART_SIZE]
+        self.reader = reader
+        self.started, self.progress, self.complete, self.failed = AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()
+        self.validator = AsyncMock()
+        self.lan = LanServer(self.started, self.reader, self.progress, self.complete, self.failed,
+            storage_path=self.path, on_validate=self.validator)
+        self.client = TestClient(TestServer(self.lan.app))
+        await self.client.start_server()
+        self.lan.ready = True
+        self.job = self.lan.issue(self.members, 'batch.zip', -100, 0, 123)
+        self.url = '/download/'+self.job.token
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        self.temp.cleanup()
+
+    async def test_bounded_prefix_and_if_range_tail_join_to_valid_zip(self):
+        split = 1024*1024+73
+        response = await self.client.get(self.url, headers={'Range':f'bytes=0-{split-1}'})
+        first = await response.read()
+        self.assertEqual(response.status, 206)
+        self.assertEqual(len(first), split)
+        self.assertEqual(response.headers['Accept-Ranges'], 'bytes')
+        self.complete.assert_not_awaited()
+        etag = response.headers['ETag']
+        response = await self.client.get(self.url, headers={'Range':f'bytes={split}-', 'If-Range':etag})
+        last = await response.read()
+        self.assertEqual(response.status, 206)
+        self.assertEqual(response.headers['Content-Range'], f'bytes {split}-{zip_size(self.members)-1}/{zip_size(self.members)}')
+        import asyncio
+        await asyncio.sleep(0)
+        self.complete.assert_awaited_once()
+        with __import__('zipfile').ZipFile(io.BytesIO(first+last)) as archive:
+            self.assertEqual(archive.read('Episode 10.mkv'), self.data)
+            self.assertIsNone(archive.testzip())
+
+    async def test_resume_survives_service_restart(self):
+        split = 1000051
+        response = await self.client.get(self.url, headers={'Range':f'bytes=0-{split-1}'})
+        first = await response.read()
+        etag = response.headers['ETag']
+        await self.client.close()
+        second = LanServer(self.started, self.reader, self.progress, self.complete, self.failed,
+            storage_path=self.path, on_validate=self.validator)
+        self.client = TestClient(TestServer(second.app))
+        await self.client.start_server()
+        response = await self.client.get(self.url, headers={'Range':f'bytes={split}-','If-Range':etag})
+        self.assertEqual(response.status, 206)
+        self.assertEqual(response.headers['ETag'], etag)
+        with __import__('zipfile').ZipFile(io.BytesIO(first+await response.read())) as archive:
+            self.assertEqual(archive.read('Episode 10.mkv'), self.data)
+
+    async def test_head_advertises_length_ranges_and_stable_validator_without_fetching(self):
+        response = await self.client.head(self.url)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(int(response.headers['Content-Length']), zip_size(self.members))
+        self.assertEqual(response.headers['Accept-Ranges'], 'bytes')
+        self.assertIn('zip-v1-', response.headers['ETag'])
+        self.assertEqual(await response.read(), b'')
+        self.started.assert_not_awaited()
+        self.validator.assert_not_awaited()
+        self.assertEqual(self.offsets, [])
+
+    async def test_if_range_mismatch_returns_full_200_not_mixed_partial(self):
+        response = await self.client.get(self.url, headers={'Range':'bytes=100-', 'If-Range':'"other-archive"'})
+        self.assertEqual(response.status, 200)
+        self.assertNotIn('Content-Range', response.headers)
+        payload = await response.read()
+        self.assertTrue(payload.startswith(b'PK\x03\x04'))
+        self.assertEqual(len(payload), zip_size(self.members))
+
+    async def test_invalid_and_multi_ranges_return_416_with_total(self):
+        for value in ('bytes=999999999-', 'bytes=0-1,4-5', 'bytes=-0'):
+            response = await self.client.get(self.url, headers={'Range':value})
+            self.assertEqual(response.status, 416)
+            self.assertEqual(response.headers['Content-Range'], f'bytes */{zip_size(self.members)}')
+        self.assertEqual(self.offsets, [])
+
+    async def test_suffix_only_probe_is_not_full_batch_completion(self):
+        response = await self.client.get(self.url, headers={'Range':'bytes=-22'})
+        self.assertEqual(response.status, 206)
+        self.assertEqual(len(await response.read()), 22)
+        self.complete.assert_not_awaited()
+
+    async def test_changed_source_is_rejected_before_partial_response(self):
+        self.validator.side_effect = ValueError('Source changed: do not append')
+        response = await self.client.get(self.url, headers={'Range':'bytes=100-'})
+        self.assertEqual(response.status, 409)
+        self.assertIn('Source changed', await response.text())
+        self.assertEqual(self.offsets, [])
+        self.complete.assert_not_awaited()
+
+    async def test_interrupted_response_then_resume_keeps_data_and_skips_prior_source_bytes(self):
+        import asyncio
+        from aiohttp import ClientPayloadError
+        from app.resume import CHECKPOINT_BYTES
+        # Large enough to persist a 4 MiB CRC checkpoint before the interruption.
+        self.data = b'0123456789abcdef'*(1024*1024)
+        self.members[0].item.size = len(self.data)
+        first = bytearray()
+        async def interrupt(job, current, total):
+            if current > 7*1024**2:
+                raise ConnectionResetError('Simulated interrupted Wi-Fi transfer')
+        self.lan.on_progress = interrupt
+        response = await self.client.get(self.url)
+        try:
+            while True:
+                block = await response.content.read(128*1024)
+                if not block:
+                    break
+                first.extend(block)
+        except ClientPayloadError:
+            pass
+        finally:
+            response.release()
+        self.assertGreater(len(first), CHECKPOINT_BYTES)
+        self.assertLess(len(first), zip_size(self.members))
+        await asyncio.sleep(0)
+        self.failed.assert_awaited_once()
+        self.complete.assert_not_awaited()
+        self.lan.on_progress = self.progress
+        self.offsets.clear()
+        response = await self.client.get(self.url, headers={'Range':f'bytes={len(first)}-'})
+        self.assertEqual(response.status, 206)
+        rest = await response.read()
+        self.assertGreater(self.offsets[0], 0)
+        self.assertLess(len(first)-self.offsets[0], CHECKPOINT_BYTES+1024**2)
+        with __import__('zipfile').ZipFile(io.BytesIO(first+rest)) as archive:
+            self.assertEqual(archive.read('Episode 10.mkv'), self.data)
+            self.assertIsNone(archive.testzip())
+        await asyncio.sleep(0)
+        self.complete.assert_awaited_once()

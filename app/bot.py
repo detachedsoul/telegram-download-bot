@@ -52,7 +52,7 @@ Individual changes (number comes from /preview):
 /purgetemp — delete old-version temporary media without clearing the queue
 /status · /cancel · /clear · /help
 Transfers stream through RAM. No downloaded media/complete ZIP is stored locally.
-Wi-Fi mode: open the local ZIP link in Safari; no ZIP upload to Telegram.
+Wi-Fi mode: open the local ZIP link in Chrome; no ZIP upload to Telegram.
 Telegram mode: receiving client controls automatic downloading; saving is manual.
 
 Fields: {n:03d}, {stem}, {ext}, {date}, {chat}, {id}.
@@ -91,7 +91,8 @@ class BatchBot:
         self.work_root = config.data / "batches"
         self.work_root.mkdir(exist_ok=True, mode=0o700)
         self.lan = LanServer(self.lan_start, self.lan_read, self.lan_progress,
-                             self.lan_complete, self.lan_failure, config.lan_link_minutes * 60, config.data / "wifi-links.json")
+                             self.lan_complete, self.lan_failure, config.lan_link_minutes * 60, config.data / "wifi-links.json",
+                             on_validate=self.lan_validate, on_partial=self.lan_partial)
 
     def persist(self):
         self.state["revision"] += 1
@@ -434,7 +435,7 @@ class BatchBot:
             if path.is_dir() and path.stat().st_mtime < cutoff:
                 shutil.rmtree(path)
 
-    async def read_member(self, entity, member, number, count):
+    async def read_member(self, entity, member, number, count, offset=0):
         item = member.item
         message = await self.user.get_messages(entity, ids=item.message_id)
         if not message or not message.file:
@@ -446,10 +447,12 @@ class BatchBot:
         reported = getattr(message.file, "size", None)
         if reported is not None and reported != item.size:
             raise ValueError(f"Size check failed for item {number}. Re-scan and retry.")
-        read = 0
+        if not 0 <= offset <= item.size:
+            raise ValueError("Invalid source resume offset.")
+        read = offset
         # Close Telethon's download iterator even on cancellation/failure, returning
         # borrowed DC connections. File chunks go directly to the ZIP/upload path.
-        async with self.user.iter_download(message.media, request_size=PART_SIZE,
+        async with self.user.iter_download(message.media, offset=offset, request_size=PART_SIZE,
                                            chunk_size=PART_SIZE, file_size=item.size) as download:
             async for chunk in download:
                 chunk = bytes(chunk)
@@ -479,7 +482,7 @@ class BatchBot:
         name = safe_name(f"{self.state['source']['title']}_{items[0].message_id}-{items[-1].message_id}.zip")
         job = self.lan.issue(members, name, self.state["source"]["id"], self.state["revision"], self.owner)
         lifetime = "No automatic expiry; reusable until you revoke it." if not self.cfg.lan_link_minutes else f"New downloads may start for {self.cfg.lan_link_minutes} minutes. Running downloads are not stopped by expiry."
-        await self.say(f"Your persistent Wi-Fi ZIP link:\n{base}/batch/{job.token}\n\nDirect ZIP download (open in Safari):\n{base}/download/{job.token}\n\n{len(items)} files · {human(zip_size(members))} · {lifetime}\nThis link freezes this selection and its renamed filenames. Later edits/new batches do not change or revoke it. Re-opening it intentionally re-downloads the same ZIP, even if completion receipts exist.\nBoth devices must stay on the same trusted Wi-Fi, with this computer running. No source files are fetched until the ZIP download starts. No local media files and no ZIP upload to Telegram. Safari controls saving.\nLinks survive service restarts if the same data folder and laptop address/port are kept. Use /revokelinks to revoke all saved links. Never share these bearer links.", link_preview=False)
+        await self.say(f"Your persistent Wi-Fi ZIP link:\n{base}/batch/{job.token}\n\nDirect ZIP download (open in Chrome):\n{base}/download/{job.token}\n\n{len(items)} files · {human(zip_size(members))} · {lifetime}\nThis link freezes this selection and its renamed filenames. Later edits/new batches do not change or revoke it. Re-opening it intentionally re-downloads the same ZIP, even if completion receipts exist.\nBoth devices must stay on the same trusted Wi-Fi, with this computer running. No source files are fetched until the ZIP download starts. HTTP resume is enabled: if interrupted, keep the partial download and use Chrome Downloads → Resume/Retry if offered; reopening this link may start over. No local media files and no ZIP upload to Telegram. Chrome/iOS controls saving and whether the browser retains/resumes the partial download.\nLinks survive service restarts if the same data folder and laptop address/port are kept. Use /revokelinks to revoke all saved links. Never share these bearer links.", link_preview=False)
 
     async def lan_start(self, job):
         async with self.ui_lock:
@@ -492,13 +495,35 @@ class BatchBot:
             self.last_progress = 0.0
             self.phase = "Wi-Fi ZIP transfer starting"
 
-    async def lan_read(self, job, member):
+    async def lan_validate(self, job):
+        job.entity = await self.user.get_entity(job.source_id)
+        if getattr(job.entity, "noforwards", False):
+            raise ValueError("Source content is protected; transfer stopped.")
+        # Fetch only metadata in batches before sending any partial response. This
+        # validates even earlier members whose bytes are skipped using CRC state.
+        for start in range(0, len(job.members), 100):
+            members = job.members[start:start+100]
+            messages = await self.user.get_messages(job.entity, ids=[m.item.message_id for m in members])
+            by_id = {message.id: message for message in messages if message is not None}
+            for member in members:
+                if not member.item.media_key:
+                    raise ValueError("This old link has no stable Telegram media identity. Re-scan and create a new link before downloading/resuming; the partial ZIP cannot safely be mixed with unverified sources.")
+                message = by_id.get(member.item.message_id)
+                if not message or not message.file or getattr(message, "noforwards", False):
+                    raise ValueError("A saved source item is unavailable/protected. Do not append to the partial ZIP; create a new batch if needed.")
+                if message.file.size != member.item.size or (member.item.media_key and telegram_media_key(message) != member.item.media_key):
+                    raise ValueError("A saved source attachment changed. Resume refused to avoid mixing different ZIP contents. Create a new batch link instead.")
+
+    async def lan_partial(self, job):
+        self.phase = "Idle"
+
+    async def lan_read(self, job, member, offset=0):
         if job.entity is None:
             job.entity = await self.user.get_entity(job.source_id)
             if getattr(job.entity, "noforwards", False):
                 raise ValueError("Source content is protected; transfer stopped.")
         number = job.members.index(member) + 1
-        async with aclosing(self.read_member(job.entity, member, number, len(job.members))) as source:
+        async with aclosing(self.read_member(job.entity, member, number, len(job.members), offset=offset)) as source:
             async for chunk in source:
                 yield chunk
 
@@ -510,14 +535,14 @@ class BatchBot:
         job.completed = True
         self.phase = "Idle"
         try:
-            await self.say(f"Wi-Fi ZIP stream finished: {len(job.members)} files. Check Safari Downloads/Files on your iPhone. The server finished sending; it cannot verify that the browser saved a permanent copy.\nNo source files or complete ZIP were stored on this computer and no ZIP was uploaded to Telegram. {self.pending_count()} pending file(s) remain. Use /next for the next batch. The same saved link can re-download this exact batch; /skipdone only affects new queues/jobs.")
+            await self.say(f"Wi-Fi ZIP stream finished: {len(job.members)} files. Check Chrome Downloads/Files on your iPhone. The server finished sending; it cannot verify that the browser saved a permanent copy.\nNo source files or complete ZIP were stored on this computer and no ZIP was uploaded to Telegram. {self.pending_count()} pending file(s) remain. Use /next for the next batch. The same saved link can re-download this exact batch; /skipdone only affects new queues/jobs.")
         except Exception:
             log.warning("Could not send Wi-Fi completion notice; browser stream completed.")
 
     async def lan_failure(self, job):
         self.phase = "Idle"
         try:
-            await self.say("Wi-Fi ZIP transfer interrupted. No completion receipt was recorded for this attempt. Discard any partial browser download and retry the same saved link from the beginning. No downloaded media is kept on this computer.")
+            await self.say("Wi-Fi ZIP transfer interrupted. No completion receipt was recorded for this attempt. Keep the partial download. In Chrome Downloads, use Resume/Retry if offered. The server accepts byte ranges using the same link; opening the link as a new download can still start over. Small ZIP checkpoints were saved, not media files. If the browser only offers a new download, this service cannot force it to keep/resume the old partial file. No downloaded media is kept on this computer.")
         except Exception:
             log.warning("Could not send Wi-Fi failure notice.")
 
@@ -548,7 +573,7 @@ class BatchBot:
                 await self.progress("Finalizing ZIP in Telegram…", True)
                 await self.bot.send_file(self.owner, handle, force_document=True,
                     attributes=[types.DocumentAttributeFilename(name)], mime_type="application/zip",
-                    caption=f"{len(items)} renamed files in one ZIP. On iPhone: Share → Save to Files.", parse_mode=None)
+                    caption=f"{len(items)} renamed files in one ZIP. On iPhone: open the ZIP/download, then Share → Save to Files.", parse_mode=None)
                 sent = 1
                 self.ledger.mark_delivered(self.owner, source_id, items)
             else:
@@ -587,7 +612,7 @@ class BatchBot:
                 return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly group/channel history and bot chat files available to this account can be used. Phone number is not displayed.")
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
-                return await self.say(f"{self.phase}\nStorage: bounded RAM streaming; no local media files\nDelivery: {self.state['delivery']}\nWi-Fi links waiting: {self.lan.waiting}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nSelected queue entries: {len(self.eligible_items())}\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+                return await self.say(f"{self.phase}\nWi-Fi ZIP HTTP resume: enabled (v1.8)\nStorage: bounded RAM streaming; small resume checkpoints, no local media files\nDelivery: {self.state['delivery']}\nWi-Fi links waiting: {self.lan.waiting}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nSelected queue entries: {len(self.eligible_items())}\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
             if cmd == "/history":
                 source = self.state["source"]
                 total = self.ledger.count(self.owner)
@@ -617,7 +642,7 @@ class BatchBot:
                 if self.state["delivery"] == "wifi":
                     self.state["zip"] = True
                 self.persist()
-                await self.say("Delivery set to Wi-Fi. Use /save, confirm, then open the private local ZIP link in Safari. Both devices must share trusted Wi-Fi. ZIP mode enabled." if args.lower() == "wifi" else "Delivery set to Telegram. This uploads the result back to Telegram and may use substantially more internet/mobile data. Use /save to confirm.")
+                await self.say("Delivery set to Wi-Fi. Use /save, confirm, then open the private local ZIP link in Chrome. Both devices must share trusted Wi-Fi. ZIP mode enabled." if args.lower() == "wifi" else "Delivery set to Telegram. This uploads the result back to Telegram and may use substantially more internet/mobile data. Use /save to confirm.")
             elif cmd == "/batchsize":
                 if not args:
                     return await self.say(f"Files per download batch: {self.state['batch_size'] or 'all'}. Set with /batchsize 20 or /batchsize all.")
