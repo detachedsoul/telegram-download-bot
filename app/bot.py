@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import time
-import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -18,6 +17,7 @@ from telethon import Button, TelegramClient, events, errors, functions, types, u
 from .config import Config
 from .core import DEFAULT_PATTERN, Item, build_plan, message_item, safe_name, validate_pattern, telegram_media_key
 from .ledger import DeliveryLedger
+from .streaming import Member, zip_size, stream_zip, upload_stream, PART_SIZE, MAX_UPLOAD_BYTES
 
 log = logging.getLogger("batchbot")
 HELP = """Your private Telegram batch desk
@@ -43,7 +43,10 @@ Individual changes (number comes from /preview):
 /history — count recorded completed files
 /account — check the signed-in personal account
 /source @username — select a group, channel, or bot directly
+/purgetemp — delete old-version temporary media without clearing the queue
 /status · /cancel · /clear · /help
+Transfers stream through RAM. No downloaded media/complete ZIP is stored locally.
+Receiving Telegram clients control automatic download; iPhone Save to Files is manual.
 
 Fields: {n:03d}, {stem}, {ext}, {date}, {chat}, {id}.
 {ext} includes the dot. Keep it to preserve extensions.
@@ -147,7 +150,7 @@ class BatchBot:
             if isinstance(exc, ValueError):
                 await self.say(str(exc))
             else:
-                await self.say(f"Operation failed ({type(exc).__name__}). Check access, disk space, and connection, then retry. No source files were changed.")
+                await self.say(f"Operation failed ({type(exc).__name__}). Check source access and connection, then retry. No source files were changed.")
         finally:
             self.phase = "Idle"
 
@@ -374,7 +377,7 @@ class BatchBot:
         remaining = len(self.state["items"]) - selected
         note = f"\nSkipped {skipped} previously completed item(s)." if skipped else ""
         label = "Download all pending files" if self.state["batch_size"] is None else f"Download next {selected} file(s)"
-        await self.say(f"Ready: {selected} files in this download batch · {human(total)}{note}\n{remaining} additional file(s) stay queued for later.\nSource: {self.state['source']['title']}\nOutput: {'ZIP archive(s)' if self.state['zip'] else 'separate documents'}\nOne confirmation downloads this batch automatically—no clicking each file. Use /next after it finishes for the next batch (requires /skipdone on). This uses server disk and bandwidth. Only download content you have permission to save.",
+        await self.say(f"Ready: {selected} files in this download batch · {human(total)}{note}\n{remaining} additional file(s) stay queued for later.\nSource: {self.state['source']['title']}\nOutput: {'one streaming ZIP' if self.state['zip'] else 'streamed separate documents'}\nOne confirmation downloads this batch automatically—no clicking each file. Use /next after it finishes for the next batch (requires /skipdone on). This streams through RAM, not media files on disk, and uses bandwidth in both directions. Only download content you have permission to save.",
                        buttons=[[Button.inline(label, f"run:{self.state['revision']}".encode())], [Button.inline("Not now", b"dismiss")]])
 
     def preflight(self):
@@ -387,10 +390,15 @@ class BatchBot:
         for n, item in enumerate(items, 1):
             if item.size > self.cfg.max_file_bytes:
                 raise ValueError(f"Item {n} exceeds MAX_FILE_MB ({human(self.cfg.max_file_bytes)}). Narrow the batch or adjust the limit only if Telegram supports it. No files were downloaded.")
-        needed = total * (2 if self.state["zip"] else 1) + 256*1024**2
-        if shutil.disk_usage(self.work_root).free < needed:
-            raise ValueError(f"Not enough disk space. Need approximately {human(needed)} free.")
-        self.plan()  # validate pattern before any downloads
+        names = self.plan()[:len(items)]
+        output_limit = min(self.cfg.max_file_bytes, MAX_UPLOAD_BYTES)
+        if self.state["zip"]:
+            archive_bytes = zip_size([Member(item, name) for item, name in zip(items, names)])
+            if archive_bytes > output_limit:
+                raise ValueError(f"One ZIP would be {human(archive_bytes)}, above the output cap ({human(output_limit)}). Reduce /batchsize or scan a smaller window. No media is stored on disk.")
+        elif any(item.size <= 0 or item.size > output_limit for item in items):
+            raise ValueError("Separate documents must be nonempty and fit the streaming upload cap. Use /zip on for empty files, or reduce the file size.")
+        # No media disk-space check: only bounded RAM and network are used.
         return total
 
     def cleanup_expired(self):
@@ -399,41 +407,35 @@ class BatchBot:
             if path.is_dir() and path.stat().st_mtime < cutoff:
                 shutil.rmtree(path)
 
-    async def make_zips(self, files, folder):
-        # Independent standard ZIPs, partitioned between files (not split ZIP volumes).
-        # STORE is deliberate: media is usually compressed already, and this bounds size.
-        packs, current, weight = [], [], 22
-        for path in files:
-            estimated = path.stat().st_size + 2*len(path.name.encode("utf-8")) + 256
-            if estimated + 22 > self.cfg.max_file_bytes:
-                raise ValueError(f"{path.name} leaves no ZIP-header room under MAX_FILE_MB. Use /zip off or a smaller file range.")
-            if current and weight+estimated > self.cfg.max_file_bytes:
-                packs.append(current)
-                current, weight = [], 22
-            current.append(path)
-            weight += estimated
-        if current:
-            packs.append(current)
-        outputs = []
-        for index, pack in enumerate(packs, 1):
-            archive = folder / f"batch-{index:03d}-of-{len(packs):03d}.zip"
-            await self.progress(f"Creating ZIP {index}/{len(packs)}", True)
-            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as target:
-                for path in pack:
-                    with path.open("rb") as source, target.open(path.name, "w", force_zip64=True) as out:
-                        while True:
-                            chunk = source.read(1024*1024)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                            await asyncio.sleep(0)
-            if archive.stat().st_size > self.cfg.max_file_bytes:
-                raise ValueError("ZIP exceeds configured upload limit. Lower the batch size or use /zip off.")
-            outputs.append(archive)
-        return outputs
+    async def read_member(self, entity, member, number, count):
+        item = member.item
+        message = await self.user.get_messages(entity, ids=item.message_id)
+        if not message or not message.file:
+            raise ValueError(f"Source item {number} is unavailable. Re-scan before retrying.")
+        if item.media_key and telegram_media_key(message) != item.media_key:
+            raise ValueError(f"Source item {number} changed after scanning. Re-scan before downloading.")
+        if getattr(message, "noforwards", False):
+            raise ValueError("Protected-content message encountered. Export stopped.")
+        reported = getattr(message.file, "size", None)
+        if reported is not None and reported != item.size:
+            raise ValueError(f"Size check failed for item {number}. Re-scan and retry.")
+        read = 0
+        # Close Telethon's download iterator even on cancellation/failure, returning
+        # borrowed DC connections. File chunks go directly to the ZIP/upload path.
+        async with self.user.iter_download(message.media, request_size=PART_SIZE,
+                                           chunk_size=PART_SIZE, file_size=item.size) as download:
+            async for chunk in download:
+                chunk = bytes(chunk)
+                read += len(chunk)
+                if read > item.size:
+                    raise ValueError(f"Size check failed for item {number}. Re-scan and retry.")
+                await self.progress(f"Streaming file {number}/{count}: {member.name} · {human(read)} / {human(item.size)}")
+                yield chunk
+        if read != item.size:
+            raise ValueError(f"Size check failed for item {number}. Re-scan and retry.")
 
     async def deliver(self):
-        self.cleanup_expired()
+        self.cleanup_expired()  # Only removes leftovers from older versions.
         self.remove_completed()
         if not self.state["items"]:
             await self.say("All items in this batch are already completed. Nothing to download.")
@@ -442,74 +444,42 @@ class BatchBot:
         entity = await self.source_entity()
         items = self.batch_items()
         names = self.plan()[:len(items)]
+        members = [Member(item, name) for item, name in zip(items, names)]
         source_id = self.state["source"]["id"]
-        item_by_name = dict(zip(names, items))
-        import tempfile
-        folder = Path(tempfile.mkdtemp(prefix="batch-", dir=self.work_root))
-        folder.chmod(0o700)
-        download_dir = folder / "files"
-        download_dir.mkdir()
-        completed = False
         sent = 0
         try:
-            files, downloaded = [], 0
-            for n, (item, name) in enumerate(zip(items, names), 1):
-                await self.progress(f"Downloading {n}/{len(items)} · {name}", True)
-                message = await self.user.get_messages(entity, ids=item.message_id)
-                if not message or not message.file:
-                    raise ValueError(f"Source item {n} is no longer available. Batch stopped rather than silently omitting it. Re-scan to refresh.")
-                if item.media_key and telegram_media_key(message) != item.media_key:
-                    raise ValueError(f"Source item {n} changed after scanning. Re-scan before downloading.")
-                if getattr(message, "noforwards", False):
-                    raise ValueError("Protected-content message encountered. Export stopped.")
-                async def on_download(current, total):
-                    if current > self.cfg.max_file_bytes or downloaded+current > self.cfg.max_batch_bytes:
-                        raise ValueError("Actual download size exceeds a configured safety limit. Batch stopped.")
-                    await self.progress(f"Downloading {n}/{len(items)} · {human(current)} / {human(total)}")
-                path = download_dir / name
-                # Existing explicit paths prevent Telethon from appending an extension
-                # when the user's requested filename intentionally has none.
-                path.touch(exist_ok=False)
-                result = await self.user.download_media(message, file=str(path), progress_callback=on_download)
-                if not result or not path.exists():
-                    raise ValueError(f"Download failed for item {n}. No incomplete output will be sent.")
-                actual = path.stat().st_size
-                if item.size and actual != item.size:
-                    raise ValueError(f"Size check failed for item {n}. Re-scan and retry.")
-                if actual > self.cfg.max_file_bytes or downloaded+actual > self.cfg.max_batch_bytes:
-                    raise ValueError("Actual file size exceeds the configured limits.")
-                downloaded += actual
-                files.append(path)
-            outputs = await self.make_zips(files, folder) if self.state["zip"] else files
-            for n, path in enumerate(outputs, 1):
-                await self.progress(f"Sending {n}/{len(outputs)} · {path.name}", True)
-                async def on_upload(current, total):
-                    await self.progress(f"Sending {n}/{len(outputs)} · {human(current)} / {human(total)}")
-                await self.bot.send_file(self.owner, str(path), force_document=True,
-                                         caption=f"{n}/{len(outputs)} · {path.name}", parse_mode=None,
-                                         progress_callback=on_upload)
-                sent += 1
-                # Receipt only after Telegram confirms sending this output.
-                if self.state["zip"]:
-                    with zipfile.ZipFile(path) as archive:
-                        delivered_items = [item_by_name[name] for name in archive.namelist()]
-                else:
-                    delivered_items = [item_by_name[path.name]]
-                self.ledger.mark_delivered(self.owner, source_id, delivered_items)
-            completed = True
-            remaining = self.pending_count()
-            await self.say(f"Done: {len(items)} files delivered as {len(outputs)} {'ZIP archive(s)' if self.state['zip'] else 'document(s)'}.\nDownload them here from Telegram Web or your iPhone. Source messages are unchanged. Completion receipts were saved. {remaining} pending file(s) remain in this scanned queue. Use /next to confirm the next batch with /skipdone on; use /downloadall to scan again. /clear removes the queue, not receipts.")
-        except BaseException:
-            if sent:
-                await self.say(f"Delivery stopped after {sent} outputs. Outputs confirmed in the completion ledger will be skipped on retry with /skipdone on. An interrupted send/receipt can still produce a duplicate; check the chat before retrying.")
-            raise
-        finally:
-            if completed:
-                shutil.rmtree(folder, ignore_errors=True)
+            if self.state["zip"]:
+                positions = {member.item.message_id: n for n, member in enumerate(members, 1)}
+                def reader(member):
+                    return self.read_member(entity, member, positions[member.item.message_id], len(members))
+                name = safe_name(f"{self.state['source']['title']}_{items[0].message_id}-{items[-1].message_id}.zip")
+                size = zip_size(members)
+                await self.progress(f"Streaming one ZIP · {len(items)} files · {human(size)} · no local media files", True)
+                async def upload_progress(current, total):
+                    await self.progress(f"Streaming ZIP to Telegram · {human(current)} / {human(total)}")
+                handle = await upload_stream(self.bot, stream_zip(members, reader), size, name, upload_progress)
+                await self.progress("Finalizing ZIP in Telegram…", True)
+                await self.bot.send_file(self.owner, handle, force_document=True,
+                    attributes=[types.DocumentAttributeFilename(name)], mime_type="application/zip",
+                    caption=f"{len(items)} renamed files in one ZIP. On iPhone: Share → Save to Files.", parse_mode=None)
+                sent = 1
+                self.ledger.mark_delivered(self.owner, source_id, items)
             else:
-                # Keep failed/cancelled downloads briefly for inspection, not automatic resume.
-                folder.touch(exist_ok=True)
-                await self.say(f"Incomplete local working files are retained for up to {self.cfg.keep_hours} hours, then removed by housekeeping. Retries start fresh. /clear deletes them now.")
+                for n, member in enumerate(members, 1):
+                    async def upload_progress(current, total):
+                        await self.progress(f"Streaming document {n}/{len(members)} · {human(current)} / {human(total)}")
+                    handle = await upload_stream(self.bot, self.read_member(entity, member, n, len(members)),
+                                                 member.item.size, member.name, upload_progress)
+                    await self.bot.send_file(self.owner, handle, force_document=True,
+                        attributes=[types.DocumentAttributeFilename(member.name)], mime_type="application/octet-stream",
+                        caption=f"{n}/{len(members)} · {member.name}", parse_mode=None)
+                    sent += 1
+                    self.ledger.mark_delivered(self.owner, source_id, [member.item])
+            remaining = self.pending_count()
+            await self.say(f"Done: {len(items)} files delivered as {'one ZIP' if self.state['zip'] else str(sent) + ' document(s)'}. No source files or complete archive were stored on Windows.\nTelegram controls device auto-download; enable it in your receiving client if supported. On iPhone, manually save the ZIP with Share → Save to Files.\n{remaining} pending file(s) remain. Use /next with /skipdone on. Small session/settings/receipt files remain on this computer.")
+        except BaseException:
+            await self.say(f"Transfer stopped. {sent} output(s) were confirmed sent before the interruption. Recorded completions will be skipped on retry with /skipdone on. No downloaded media is retained locally. Retry starts a new stream; a send interrupted before receipt recording can cause a duplicate.")
+            raise
 
     async def command(self, event):
         if not event.is_private or event.sender_id != self.owner:
@@ -530,7 +500,7 @@ class BatchBot:
                 return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly group/channel history and bot chat files available to this account can be used. Phone number is not displayed.")
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
-                return await self.say(f"{self.phase}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+                return await self.say(f"{self.phase}\nStorage: bounded RAM streaming; no local media files\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
             if cmd == "/history":
                 source = self.state["source"]
                 total = self.ledger.count(self.owner)
@@ -609,13 +579,20 @@ class BatchBot:
                     raise ValueError("Use /zip on or /zip off.")
                 self.state["zip"] = args.lower() == "on"
                 self.persist()
-                await self.say(f"ZIP output is {args.lower()}. " + ("Large batches are partitioned into separate standard ZIP files when necessary." if self.state["zip"] else "Files will be sent individually, all automatically."))
+                await self.say(f"ZIP output is {args.lower()}. " + ("Each job sends one streaming ZIP. If it exceeds the upload cap, reduce /batchsize." if self.state["zip"] else "Files will be sent individually, all automatically."))
             elif cmd in ("/save", "/next"):
                 if args:
                     raise ValueError("Set the file count with /batchsize N, then use /save or /next without an argument.")
                 if cmd == "/next" and not self.state["skip_done"]:
                     raise ValueError("Use /skipdone on before /next so completed files are not repeated. /save with skipdone off deliberately allows re-downloading.")
                 await self.offer_save()
+            elif cmd == "/purgetemp":
+                count = 0
+                for path in self.work_root.iterdir():
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                        count += 1
+                await self.say(f"Removed {count} legacy temporary folder(s). Queue, login sessions, settings, and completion receipts are unchanged. New transfers do not create local media files.")
             elif cmd == "/clear":
                 self.state["items"], self.state["overrides"] = [], {}
                 self.persist()

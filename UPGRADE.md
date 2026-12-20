@@ -1,63 +1,53 @@
-# v1.4 — choose the number of files per batch
+# v1.5 — one ZIP per batch, without local media storage
 
-## Update your Windows installation
+This release replaces the disk-based transfer path. Windows relays small chunks through RAM into one ZIP uploaded to Telegram. It does not store source files or the complete ZIP on your laptop, and it does not hold the whole archive in RAM. Small login/settings/receipt files remain.
 
-1. Stop the bot terminal with **Ctrl+C**.
-2. Extract this ZIP to a **separate folder**.
-3. Copy its entire **`app` folder** into your existing project folder and choose **Replace files**.
-4. Keep your existing **`.env`**, **`data`**, and **`.venv`** unchanged. This preserves your account login, completion receipts, and queued files. No new dependencies or login are needed if v1.3 worked.
-5. Restart in your existing project folder:
+## Update Windows, preserving login and queue
+
+1. Stop the bot terminal with **Ctrl+C**. Stop any other old instance too.
+2. Extract this ZIP into a **separate folder**.
+3. Copy the extracted entire **`app` folder** into your existing project, replacing files. This is important: **`app/streaming.py` is new**.
+4. Keep your existing **`.env`**, **`data`**, and **`.venv`** unchanged. No new dependency or login is needed if v1.4 worked.
+5. Restart from the same existing project folder:
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.bot
 ```
 
-## Example: download 20 files per batch
-
-If the source is already selected:
+In Telegram:
 
 ```text
-/skipdone on
-/batchsize 20
+/status
+/purgetemp
 /zip on
-/downloadall
-```
-
-If needed, select it first with `/source @OtherBotUsername`.
-
-The confirmation will show up to **20 files** for this job, and how many additional files stay queued. Confirm once; individual files are downloaded automatically.
-
-After delivery:
-
-```text
-/next
-```
-
-Confirm the next batch. Repeat `/next` until there are no pending files. It consumes the existing queue without re-scanning or re-downloading recorded completions. `/save` also respects the file-count setting.
-
-## Other settings
-
-```text
-/batchsize
 /batchsize 10
-/batchsize all
+/save
 ```
 
-These show the current setting, change it to at most 10 files per job, and remove the count cap respectively. The preference persists across restarts and `/clear`. Valid numeric values are 1 through configured `MAX_FILES` (5,000 by default).
+`/status` should report **bounded RAM streaming**. `/purgetemp` removes old-version temporary media without clearing your queue, sessions, or completion receipts. `/save` confirms the next batch from your existing queue. If no queue exists, select your source with `/source @OtherBotUsername`, then run `/downloadall`.
 
-## Important details
+Tap the one batch confirmation. The service streams the source attachments, applies renamed ZIP entries, and sends you **one ZIP**. Use `/status` for progress and `/next` to confirm the next queued batch afterward.
 
-- This setting counts **files**, not messages. `/scan 1000` and `/downloadall 1000` still scan a window of 1,000 messages; they do not mean 1,000 files per batch.
-- The final batch may contain fewer files than the setting.
-- The remaining queue is not thrown away. Planned filenames and numbering are preserved across `/next`; byte/disk checks apply to the current job only.
-- `/next` requires `/skipdone on`; otherwise use `/skipdone on` first. `/save` with skipdone off deliberately permits re-downloading the current prefix.
-- `/downloadall` creates a fresh scanned queue. Use `/next` to finish the existing queue instead of repeatedly re-scanning.
-- Existing file, byte, disk, scan, and Telegram limits remain in force. A count limit does not bypass them. If the scan hit a history cap, use additional date ranges to collect older files afterward.
-- Files are oldest first within the collected window; a capped scan is not guaranteed to include the globally oldest files.
-- Changing the source clears its old queue, as before. Completion receipts remain intact and scoped to their account/source.
-- The setting controls a download job's file count, not the number of files in each ZIP. Telegram/output-size caps may require more than one ZIP per job.
-- Each next batch is explicitly confirmed; there is no unattended loop. The service still cannot detect manually downloaded device files or silently save into the iPhone filesystem.
+## Receiving the ZIP on your iPhone
 
-## Verification
+Open the received ZIP and use **Share → Save to Files**. This is the one archive to save, rather than one action for every source file. It is not silently written to the iPhone filesystem.
 
-81 local automated tests passed. New coverage includes persistent batch-size settings, invalid values, delivery caps, remainder preservation, next-batch progression, stable planned names, exhausted queues, and active-batch preflight. Telegram transfers are mocked in these tests; live account transfers remain to be verified by the operator.
+Where your receiving Telegram client supports auto-download, enable its own file-download setting. This may populate Telegram's cache rather than export into your preferred folder. The bot cannot change device settings, force browser downloads, grant permissions, or guarantee automatic saving on any device.
+
+## Changes and limits
+
+- No source-file/complete-ZIP disk writes, full in-memory archive, or GiB media disk preflight. Ordinary system disk space is still needed for Python, sessions, settings, and receipts. OS paging/swap is outside the application's control.
+- Each ZIP job sends **exactly one archive**. A batch over the smaller of configured `MAX_FILE_MB` and the conservative Telegram streaming cap (4,000 × 512 KiB) is rejected **before transfer**. Reduce `/batchsize`; the queue is kept. The default output cap remains 1,900 MiB, including archive headers.
+- Streaming ZIP uses STORE, not compression; it packages files but does not promise size reduction. It uses standard UTF-8 ZIP headers and trailing CRC/size descriptors.
+- The Windows process stays online and uses internet bandwidth in both directions. Only the final result is then downloaded by the receiving device through Telegram.
+- Failed/incomplete ZIP jobs write no completion receipts or local media leftovers. Retry restarts the stream. Telegram may temporarily retain unsent uploaded parts until its own expiry.
+- Completion receipts from previous versions remain valid. Manual device downloads are still unknown; reposts in different source messages may count as new files.
+- A network interruption after a final send but before receipt recording can still result in a duplicate on retry.
+- `/zip off` also streams separate renamed documents without local media files, but your requested one-ZIP workflow uses `/zip on`.
+- Bot-chat discovery, rename patterns, individual overrides, batch counts, queue progression, and owner-only controls are preserved.
+
+## First check
+
+Try `/batchsize 1` with one small non-sensitive file first. Verify that the ZIP opens on your iPhone, then restore your desired batch count. Live Telegram and iPhone behavior are not verified by offline tests.
+
+98 local tests passed. Tests check ZIP readability/CRC/length, upload part handling, cancellation cleanup, no media-file writes, durable receipts, and queue behavior. A synthetic 64 MiB ZIP stream uses under 8 MiB peak traced generator/uploader allocations in the test; this is not a whole-process/live-network memory measurement.

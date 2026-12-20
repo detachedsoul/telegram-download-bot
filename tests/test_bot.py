@@ -1,10 +1,11 @@
 import asyncio
+import io
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from app.bot import BatchBot
 from app.config import Config
 from app.core import Item
@@ -16,16 +17,31 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.app = BatchBot(config)
         self.app.owner = 12345
         self.original_user, self.original_bot = self.app.user, self.app.bot
-        self.app.bot = SimpleNamespace(send_message=AsyncMock(), send_file=AsyncMock())
+        self.uploaded_parts = {}
+        async def accept_part(request):
+            self.uploaded_parts.setdefault(request.file_id, {})[request.file_part] = request.bytes
+            return True
+        self.app.bot = AsyncMock(side_effect=accept_part)
+        self.app.bot.send_message = AsyncMock()
+        self.app.bot.send_file = AsyncMock()
         self.app.state["source"] = {"id": -100123, "title": "Lessons"}
         self.app.state["items"] = [Item(1, 'one.pdf', 3, '2026-12-11').to_dict(), Item(2, 'two.pdf', 3, '2026-12-11').to_dict()]
         self.app.user = SimpleNamespace(get_entity=AsyncMock(return_value=SimpleNamespace(noforwards=False)),
-                                        get_messages=AsyncMock(return_value=SimpleNamespace(file=True, noforwards=False)))
-        async def download(message, file, progress_callback):
-            Path(file).write_bytes(b'abc')
-            await progress_callback(3, 3)
-            return file
-        self.app.user.download_media = download
+                                        get_messages=AsyncMock(return_value=SimpleNamespace(file=True, noforwards=False, media="mock-media")))
+        class Download:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            def __aiter__(self):
+                async def chunks():
+                    yield b'abc'
+                return chunks()
+        self.app.user.iter_download = lambda *args, **kwargs: Download()
+
+    def file_bytes(self, handle):
+        parts = self.uploaded_parts[handle.id]
+        return b''.join(parts[n] for n in sorted(parts))
 
     async def asyncTearDown(self):
         self.app.ledger.close()
@@ -39,7 +55,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_zip_delivery_end_to_end_with_mocked_telegram(self):
         captures = []
         async def send(owner, path, **kwargs):
-            with zipfile.ZipFile(path) as z:
+            with zipfile.ZipFile(io.BytesIO(self.file_bytes(path))) as z:
                 captures.append((z.namelist(), [z.read(n) for n in z.namelist()]))
         self.app.bot.send_file.side_effect = send
         await self.app.deliver()
@@ -93,18 +109,13 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             await self.app.deliver()
         self.app.bot.send_file.assert_not_awaited()
 
-    async def test_zip_partition(self):
+    async def test_single_zip_limit_requires_smaller_batch(self):
         object.__setattr__(self.app.cfg, 'max_file_bytes', 1000)
-        folder = Path(self.tmp.name)
-        files = [folder / 'a.pdf', folder / 'b.pdf']
-        for f in files:
-            f.write_bytes(b'x'*500)
-        output = await self.app.make_zips(files, folder)
-        self.assertEqual(len(output), 2)
-        for f in output:
-            self.assertLessEqual(f.stat().st_size, 1000)
-            with zipfile.ZipFile(f) as z:
-                self.assertIsNone(z.testzip())
+        for item in self.app.state['items']:
+            item['size'] = 500
+        with self.assertRaisesRegex(ValueError, 'One ZIP'):
+            self.app.preflight()
+        self.app.bot.assert_not_awaited()
 
     async def test_empty_batch_rejected(self):
         self.app.state['items'] = []
@@ -164,7 +175,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.app.state['zip'] = False
         outputs = []
         async def send(owner, path, **kwargs):
-            outputs.append(Path(path).name)
+            outputs.append(path.name)
         self.app.bot.send_file.side_effect = send
         await self.app.deliver()
         self.assertEqual(outputs, ['File_1', 'File_2'])
@@ -342,7 +353,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.app.bot.send_file.reset_mock(side_effect=True)
         await self.app.deliver()
         self.assertEqual(self.app.bot.send_file.await_count, 1)
-        self.assertEqual(Path(self.app.bot.send_file.call_args.args[1]).name, 'Lessons_002_two.pdf')
+        self.assertEqual(self.app.bot.send_file.call_args.args[1].name, 'Lessons_002_two.pdf')
         self.assertEqual(self.app.ledger.count(self.app.owner), 2)
 
     async def test_skipdone_off_allows_intentional_redownload(self):
@@ -422,7 +433,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.app.state['batch_size'] = 1
         delivered_names = []
         async def capture(owner, path, **kwargs):
-            with zipfile.ZipFile(path) as archive:
+            with zipfile.ZipFile(io.BytesIO(self.file_bytes(path))) as archive:
                 delivered_names.extend(archive.namelist())
         self.app.bot.send_file.side_effect = capture
         await self.app.deliver()
@@ -436,7 +447,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.app.state['zip'] = False
         output = []
         async def capture(owner, path, **kwargs):
-            output.append(Path(path).name)
+            output.append(path.name)
         self.app.bot.send_file.side_effect = capture
         await self.app.deliver()
         await self.app.command(self.event('/next'))
@@ -495,6 +506,42 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.app.command(self.event('/next'))
         self.assertIn('No pending files', self.app.bot.send_message.call_args.args[1])
         self.app.bot.send_file.assert_not_awaited()
+
+    async def test_streaming_delivery_never_opens_media_files_or_makes_tempdir(self):
+        with patch('pathlib.Path.open', side_effect=AssertionError('File content must not be opened on disk')), \
+             patch('tempfile.mkdtemp', side_effect=AssertionError('No temp media directories')):
+            await self.app.deliver()
+        self.assertEqual(self.app.ledger.count(self.app.owner), 2)
+        self.assertEqual(list(self.app.work_root.iterdir()), [])
+
+    async def test_zip_upload_rejection_records_no_completion(self):
+        self.app.bot.side_effect = None
+        self.app.bot.return_value = False
+        with self.assertRaisesRegex(ValueError, 'rejected an upload part'):
+            await self.app.deliver()
+        self.assertEqual(self.app.ledger.count(self.app.owner), 0)
+        self.app.bot.send_file.assert_not_awaited()
+
+    async def test_zip_final_send_failure_records_no_completion(self):
+        self.app.bot.send_file.side_effect = RuntimeError('network failure')
+        with self.assertRaises(RuntimeError):
+            await self.app.deliver()
+        self.assertEqual(self.app.ledger.count(self.app.owner), 0)
+        self.assertEqual(list(self.app.work_root.iterdir()), [])
+
+    async def test_purgetemp_removes_legacy_media_without_clearing_queue(self):
+        old = self.app.work_root / 'batch-legacy'
+        old.mkdir()
+        (old / 'old.zip').write_bytes(b'old content')
+        await self.app.command(self.event('/purgetemp'))
+        self.assertFalse(old.exists())
+        self.assertEqual(len(self.app.state['items']), 2)
+        self.assertIsNotNone(self.app.state['source'])
+
+    async def test_purgetemp_preserves_completion_receipts(self):
+        await self.app.deliver()
+        await self.app.command(self.event('/purgetemp'))
+        self.assertEqual(self.app.ledger.count(self.app.owner), 2)
 
     async def test_csv_preview(self):
         await self.app.preview('full')

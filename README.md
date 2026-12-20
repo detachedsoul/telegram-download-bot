@@ -1,67 +1,52 @@
-# Telegram Batch Desk
+# Telegram Batch Desk · v1.5
 
-**Collect once. Rename together. Download as ZIP.**
+**Collect attachments, rename them, and receive one ZIP per batch—without storing downloaded files or complete ZIPs on the computer running the service.**
 
-A private Telegram bot controlled from **Telegram Web or the Telegram iPhone app**, backed by your own Telegram account and a service you run on a computer/server. No file-by-file selection and no need to add the bot to source groups.
+Control your private bot from Telegram on iPhone, Telegram Web, or another client. Your personal Telegram account reads accessible group/channel history or file attachments already received from another bot. A Windows computer or server relays small chunks through RAM to a new ZIP in Telegram.
 
-> **What it accesses:** file messages in groups/channels and private bot chats your account can read. It cannot detect files already downloaded to your iPhone, Telegram's device cache, or your browser's Downloads folder. It fetches fresh copies from Telegram and sends the renamed results to your private bot chat. It does not rename the originals in the source group.
+## What this version does—and does not do
+
+- **No application-created media files on the host:** source attachments and complete ZIPs are not written to local disk or buffered in full in RAM.
+- Small login sessions, settings, cached entity information, and completion receipts **are** stored locally. The OS, Python installation, dependencies, and logs still need ordinary system resources. OS-managed paging/swap is outside the application's control; “no media temp files” is not a zero-disk-use guarantee for Windows itself.
+- The host stays online during transfers and uses download **and** upload bandwidth. The receiving device downloads the final ZIP from Telegram separately.
+- ZIP mode sends **one standard ZIP per confirmed job**. If that ZIP exceeds the output limit, the job does not start; reduce `/batchsize`. It does not silently send multiple archives.
+- The bot cannot force the receiving phone/browser to download or save a file. Telegram's receiving client controls auto-download; settings may download only into Telegram's cache, not export into an OS folder. On iPhone use **Share → Save to Files** for the final ZIP. Ownership of the source bot is not required.
+- It does not click another bot's inline buttons, send it commands, follow external download links, bypass content protections, or inspect files already downloaded on your devices.
 
 ## Features
 
-- Choose a group, channel, or another bot’s private chat once; collect its file/media messages in a history window.
-- Explicit main + archived group/channel/bot chat discovery, title/username search, and direct selection by Telegram link.
-- `/account` identifies the personal account being used, without exposing its phone number.
-- Scan the latest N messages, a date range, or history up to a configurable safety cap.
-- Bulk filename patterns, numbering, text replacement, and individual overrides.
-- Preview before downloading; export a complete CSV plan.
-- `/batchsize 20`: set up to 20 files per download job; `/next` advances through the queued files.
-- `/downloadall`: scan the selected source and download the next pending batch with one confirmation.
-- Persistent completion receipts skip source files successfully downloaded and delivered by this service, including after restart.
-- ZIP the entire batch before sending, or send every file as a separate document automatically.
-- Large batches become independent standard ZIP archives, each below the configured output limit. Files are not split across archives.
-- Owner-only control: only the signed-in account can use the bot in a private chat.
-- Filename sanitization, case-insensitive collision handling, size verification, disk-space checks, cancellation, and cleanup.
-- Source files/messages are never edited or deleted.
+- Main + archived group/channel/bot chat discovery, search by title/username, and direct source selection.
+- Collect all downloadable attachments in a history window without selecting each file.
+- Naming patterns, padded numbering, individual overrides, bulk text replacement, and full CSV preview.
+- `/batchsize 10` limits each download job to ten files, not ten messages. Remaining files stay queued; `/next` advances the queue.
+- Durable receipts skip source items successfully downloaded and delivered by this service, including after restart.
+- Streaming CRC/size verification, size caps, owner-only commands, cancellation, and safe filenames.
+- Source messages/files are never edited or deleted.
 
-## 1 · What you need
+## Existing users: upgrade first
 
-- A trusted computer or Linux VPS with **Python 3.11+**, disk space, and internet access. It must stay running while you use the bot. Alternatively, use Docker Compose.
-- Your Telegram **API ID and API hash**, created at [my.telegram.org](https://my.telegram.org) → API development tools. These are not your phone number or bot token.
-- Your own bot token, created by opening **@BotFather** in Telegram and using `/newbot`.
-- The personal Telegram account that can access your source groups or the other bot’s chat history.
+Read **UPGRADE.md**. Replace the entire `app` folder, not just `bot.py`: this release adds `app/streaming.py`.
 
-**Do not send anyone your login code, two-step verification password, `.env`, or session files. Enter credentials only into your own terminal/configuration.** The bot never asks you for login codes in Telegram.
+## New installation
 
-This is a standalone application, not an Arena-connected app. No app connector is required.
+Requires Python **3.11+** on a trusted computer/server, or Docker Compose. You cannot run this Python service inside Telegram Web or the Telegram iPhone app.
 
-## 2 · Install and configure
+Create your own API ID and hash at [my.telegram.org](https://my.telegram.org) → API development tools. Create your control bot and token using **@BotFather** → `/newbot`.
 
-Extract this project, open a terminal in the `telegram-batch-bot` folder, and run:
+**Never send anyone your `.env`, bot token, account session, login code, or two-step verification password.** Enter account credentials only in your trusted terminal.
 
 ### Windows PowerShell
+
+Open a terminal in the extracted `telegram-batch-bot` folder:
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 Copy-Item .env.example .env
 notepad .env
-.\.venv\Scripts\python.exe -m app.login
-.\.venv\Scripts\python.exe -m app.bot
 ```
 
-### macOS / Linux
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-cp .env.example .env
-# Edit .env with your own values before continuing.
-chmod 600 .env
-.venv/bin/python -m app.login
-.venv/bin/python -m app.bot
-```
-
-Fill these three `.env` values before login:
+Fill the actual credentials in `.env`:
 
 ```dotenv
 TELEGRAM_API_ID=your_numeric_api_id
@@ -69,13 +54,30 @@ TELEGRAM_API_HASH=your_api_hash
 TELEGRAM_BOT_TOKEN=your_bot_token
 ```
 
-The login command prompts in your terminal for your phone number, Telegram login code, and two-step password if enabled. It creates a local account session. The bot process then reuses that session without asking for login codes in chat.
+Then:
 
-**Only run one bot process for a given data directory.** Do not run local and Docker instances simultaneously against the same session.
+```powershell
+.\.venv\Scripts\python.exe -m app.login
+.\.venv\Scripts\python.exe -m app.bot
+```
 
-### Docker Compose alternative
+The login prompt needs your **personal account phone number**, including country code—not a bot token. Enter its Telegram login code and two-step password if prompted. The script rejects bot-token-like input and flags existing bot-account sessions.
 
-Install Docker with Compose, fill `.env`, then:
+### macOS / Linux
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp .env.example .env
+# Fill .env with your own values before continuing.
+chmod 600 .env
+.venv/bin/python -m app.login
+.venv/bin/python -m app.bot
+```
+
+### Docker Compose
+
+Fill `.env`, then:
 
 ```bash
 docker compose build
@@ -84,309 +86,217 @@ docker compose up -d
 docker compose logs --tail=50 bot
 ```
 
-Docker uses a private named volume for sessions, settings, and working files. It does **not** reuse a separately created `./data` folder. Sign in inside Docker using the login command above. `docker compose down` stops the service without deleting the volume. **`docker compose down -v` deletes sessions and local bot data.**
+Docker stores sessions/settings/receipts in a private named volume, separate from a local `./data` install. Sign in inside Docker. `docker compose down` preserves the volume; **`docker compose down -v` deletes it**. No inbound ports are needed. The container runs as an unprivileged user.
 
-No inbound ports or public website are needed; the service connects out to Telegram. The container runs as an unprivileged user. For a VPS, secure SSH, disk access, backups, and provider access as you would for a signed-in Telegram device.
+Only run **one service process** per data directory/session. Do not run a local and container instance against the same account files simultaneously. This package does not provision a hosted service or account for you.
 
-## 3 · Use it from iPhone or Telegram Web
+## Use it from your iPhone or browser
 
-Open **your bot's username**, tap **Start**, and send:
+Open your control bot's username and tap Start. Keep the service running on your computer.
 
-```text
-/sources
-```
-
-The list explicitly checks main and archived chats, removes duplicates, and displays eight entries per page. Use **Next →** to browse. Protected groups are labeled instead of hidden, but cannot be exported.
-
-Tap the group you want. To filter a long source list:
-
-```text
-/sources course
-```
-
-If a group is missing, first verify the signed-in account:
+### 1 · Select a source
 
 ```text
 /account
+/sources
 ```
 
-Then select the group directly:
+`/account` identifies the signed-in personal account without displaying its phone number. `/sources` checks main and archived chats, shows eight entries per page, and labels bot chats `[Bot]`. Search by title/username:
 
 ```text
-/source @groupusername
-/source https://t.me/groupusername
+/sources course
+/sources OtherBotUsername
 ```
 
-For a private group, `/source` also accepts its current `https://t.me/+...` or `https://t.me/joinchat/...` invite link **if Telegram confirms this account is already a member**. The bot checks the invite but never joins automatically. Paste private links only into your own owner-only bot chat, never into public support requests. Revoked/expired invite links may not work even for existing members. Private message links (`t.me/c/.../...`) and numeric chat IDs depend on a cached peer; run `/sources` first.
-
-Collect a batch without selecting individual files:
-
-```text
-/scan 1000
-```
-
-This inspects the latest **1,000 messages**, not the latest 1,000 files. Text-only messages count toward the message window. Photos, videos, audio, documents, and other downloadable media count as files; a media album contains multiple messages.
-
-Or use an inclusive date range in **UTC**:
-
-```text
-/scan 2026-12-01 2026-12-11
-```
-
-For history scanning:
-
-```text
-/scan all
-```
-
-`all` means up to `MAX_SCAN_MESSAGES` and `MAX_FILES`. The bot warns when a scan hits a cap; it never promises unlimited history. Use narrower date ranges for very large groups. Each scan replaces the current batch; files are numbered oldest first. Work through different groups by repeating `/sources` and `/scan` after finishing a batch. One batch contains one source group, channel, or bot chat.
-
-### Files delivered by another bot
-
-You do **not** need to own the source bot. Select it from `/sources` (bot entries have a `[Bot]` label), or use:
+Or select directly:
 
 ```text
 /source @OtherBotUsername
-/scan 1000
-/preview
-/zip on
-/save
+/source https://t.me/GroupUsername
 ```
 
-This reads **received file attachments already present in your personal account's chat history with that bot**. Outgoing files you uploaded to the bot are not collected. The account session performs the reading; the control bot does not attempt bot-to-bot communication.
+For private groups, a current `https://t.me/+...` or `joinchat/...` link can work **if Telegram confirms existing membership**. The service checks the invite, never automatically joins. Private message links (`t.me/c/.../...`) and numeric IDs need an already cached peer; try `/sources` first. Do not post private invite links in public support requests.
 
-- Open/start the other bot yourself in the normal Telegram app if you have not done so, and obtain the files there first.
-- Only actual Telegram attachments are collected. Text listings, website/download links, inline search results not sent to the chat, and files behind buttons are not retrieved automatically.
-- The tool does not press buttons, issue commands, trigger deep-link `start` parameters, or join chats for you. A `t.me/SomeBot?start=...` link selects the bot only; it does not start the linked workflow.
-- Only history visible to the signed-in personal account is available; deleted/expired files and protected content are not bypassed.
-- The tool's own control bot is excluded as a source to prevent recursively collecting outputs. Ordinary private chats with people are also excluded.
+Protected sources are labeled for visibility but cannot be exported. Ordinary private chats with people and this tool's own control bot are excluded.
 
-### Download all pending attachments automatically
-
-The download box/arrow beside a file attachment is Telegram's own interface. This service fetches the underlying attachment through the API; it does not need to press that box or control a browser.
-
-After selecting a source, use:
+### 2 · Set naming and batch preferences
 
 ```text
+/pattern Course_{n:03d}_{stem}{ext}
+/batchsize 10
 /skipdone on
 /zip on
+```
+
+Patterns apply to the whole queue. Setting a new pattern resets individual overrides.
+
+| Field | Meaning |
+|---|---|
+| `{n}` / `{n:03d}` | Queue number, optionally padded |
+| `{stem}` | Original name without its last extension |
+| `{ext}` | Original last extension, including the dot |
+| `{date}` | Message date in UTC, `YYYY-MM-DD` |
+| `{chat}` | Source title/display name |
+| `{id}` | Source message ID |
+
+Keep `{ext}` to preserve extensions. Renaming does not convert formats. Filesystem-unsafe characters are replaced, long names shortened, and case-insensitive name collisions numbered safely.
+
+`/batchsize` shows the setting; `/batchsize all` removes the count cap. Valid counts are 1 through `MAX_FILES` (default 5,000). The preference persists across restart and `/clear`. Limits in bytes still apply.
+
+### 3 · Collect and confirm
+
+```text
 /downloadall
 ```
 
-Then tap the download confirmation once. The next batch of pending files in the scanned window is handled automatically, up to your `/batchsize` setting (default `all`). `/downloadall` defaults to the same history safety cap as `/scan all`; **all does not mean unlimited**. It replaces the current batch and clears individual filename overrides, but preserves your bulk pattern and ZIP setting. To review names or make individual changes, use `/preview` and `/rename` before confirming, then `/save` for a fresh confirmation.
+This scans source history up to safety caps, replaces the queue, and offers one confirmation for the next batch. With `/batchsize 10`, tap **Download next 10 file(s)** (or fewer if fewer remain).
 
-For a smaller window:
+To inspect a smaller window:
 
 ```text
 /downloadall 1000
 /downloadall 2026-12-01 2026-12-11
 ```
 
-The last form is an inclusive UTC date range. `/scan` followed by `/save` remains available and also respects the skip setting.
+The numeric argument is the number of **messages scanned**, not the batch's file count. Dates are inclusive in UTC. Text-only messages count toward the scan window; a media album contains multiple messages.
 
-#### Set how many files to download per batch
+For preview/individual edits before delivery, use:
 
 ```text
-/batchsize 20
-/downloadall
+/scan 1000
+/preview
+/rename 3 Module 03 - Practice.pdf
+/save
 ```
 
-The first command saves a **20-file** per-job limit. The second scans the selected source and offers **Download next 20 file(s)** (or fewer if fewer remain). Only those files are downloaded in that job; other scanned files stay in the persistent queue.
+Include the intended extension in individual renames. `/resetname 3` removes an override. `/replace old text | new text` replaces literal, case-sensitive text in every planned name, including extensions. Spaces around `|` are trimmed; empty replacement is allowed. `/preview 2` displays another page; `/preview full` exports the complete CSV with formula-like names escaped for spreadsheet safety.
 
-When the job completes:
+If you edit after a confirmation was issued, use `/save` for a fresh confirmation. Old confirmation buttons are invalidated.
+
+### 4 · Track progress, then save the ZIP
+
+```text
+/status
+```
+
+The bot edits a progress message periodically, reporting streaming bytes/file progress and finalization. Downloading and uploading happen as one pipeline; there is no complete local ZIP waiting at the end.
+
+After success you receive one ZIP. **On iPhone:** use its Share control → **Save to Files**. Unzip in Files if desired. Exact menus depend on Telegram/iOS versions. **On Telegram Web:** use the final ZIP's download control; the browser selects the destination and permissions.
+
+You may enable automatic file downloads in your receiving Telegram client **if supported**. The service cannot configure those settings, force a browser download, grant storage permission, or guarantee export from Telegram's cache to a permanent folder. There is deliberately no claim that the bot itself saves onto your device automatically.
+
+### 5 · Next batch
 
 ```text
 /next
 ```
 
-Confirm once for the next batch. Repeat `/next` until the queue is empty. `/next` uses the existing scanned queue, not a fresh scan, and requires `/skipdone on` to avoid re-downloading completed files. `/save` also respects the batch-size setting.
+Confirm once for the next batch. It uses the existing queue without re-scanning and requires `/skipdone on`. Completed entries are removed while remaining planned names/numbering are preserved. `/preview` refreshes completed entries before displaying upcoming items.
 
-- `/batchsize` by itself shows the current setting.
-- `/batchsize 10` changes future jobs to at most 10 files. It does not discard queued files or reset their planned names.
-- `/batchsize all` removes the count cap; disk, file-size, batch-size-in-bytes, scan, and Telegram limits still apply.
-- Values must be whole numbers from 1 to the configured `MAX_FILES` (default 5,000).
-- The setting survives restart and `/clear`. An existing correct installation defaults to `all` until changed.
-- Files are taken oldest first **within the scanned queue**. A history scan reads newest messages backward before sorting its collected results, so this is not a guarantee of globally oldest-first access across unscanned history.
-- Remaining filenames are preserved as completed entries are removed; numbering does not restart at 001 on `/next`.
-- `/preview` shows the queue's planned filenames and how many files the next job will take. Confirmation shows the current batch count and how many files stay queued.
-- File/byte/disk preflight checks apply to the active batch. A later oversized file can still stop a later batch; it is not silently skipped.
-- **Do not confuse file count with message count:** `/batchsize 20` means up to 20 files per job. `/downloadall 1000` or `/scan 1000` means inspect the latest 1,000 messages, which may contain fewer file attachments.
-- `/downloadall` starts a new scan and replaces the previous queue; use `/next` to finish the existing queue. If scan caps were reached, use additional date windows afterward to collect the rest of the source history.
-- Batches are owner-triggered, not an unattended loop. Each `/next` needs one confirmation. A batch may produce multiple ZIPs due to the per-output byte cap.
+Files are oldest first **within the collected queue**. A history scan reads newest messages backward before sorting its collected results, so capped scans are not guaranteed to include globally oldest files. If caps are reached, use additional date windows after finishing the queue.
 
-#### Completion tracking
+`/downloadall` and `/scan` replace the queue and clear individual overrides, but preserve the pattern and preferences. Use `/next` rather than re-scanning to work through an existing queue. A later oversized file can stop a later batch; it is not silently omitted. Each job requires one confirmation; this is not an unattended scheduler.
 
-- `/skipdone on` is the default. `/history` reports completion receipt counts.
-- A source item is recorded only **after its output has been sent successfully to your control bot chat**. For ZIP output, a successful send records every file inside that ZIP.
-- Pending/failed outputs are not falsely marked complete. Retrying `/save` skips recorded completions while keeping the remaining planned filenames. Unfinished downloads restart from scratch; byte-level resume is not implemented.
-- Records persist in `data/delivered.sqlite3`. Keep that file/data volume when updating. `/clear` deletes the plan and temporary files, **not completion receipts**.
-- This tracks source message/media identities for each account and source, not device downloads or content checksums. It cannot know which files you manually downloaded before using it, including runs before v1.3. Reposts in a different source message/chat may still be downloaded.
-- A changed media identity on the same message is treated as new. If a file changes after the scan but before downloading, the service stops and asks for a fresh scan.
-- To intentionally re-download, use `/skipdone off`, then re-scan or run `/downloadall`. Turn `/skipdone on` back on afterward.
-- A crash/network interruption after Telegram accepts an upload but before a receipt is committed can still cause a duplicate on retry. This is not an exactly-once delivery guarantee.
-- Downloading happens on the service's computer/server. It sends the finished documents/ZIPs to Telegram; it cannot silently save to your phone or browser's filesystem.
+## Bot-chat sources
 
-### Bulk rename
+You do not need to own the other bot. Your connected **personal account** reads received file attachments already in its chat history with that bot; the control bot does not try bot-to-bot communication.
 
-```text
-/pattern Course_{n:03d}_{stem}{ext}
-/preview
-```
+Outgoing files you uploaded to the source bot are excluded. Text listings, website links, inline search results not delivered to the chat, and files hidden behind buttons are not automatically retrieved. Obtain the attachments through the source bot's normal interface first. A `t.me/BotName?start=...` link selects the bot only; it does not trigger the deep-link workflow. Deleted/expired/inaccessible/protected content is not bypassed.
 
-Example output:
+## Completion tracking
 
-```text
-Course_001_Introduction.pdf
-Course_002_Lesson Notes.docx
-Course_003_Recording.mp4
-```
+`/skipdone on` is the default. `/history` reports durable receipt counts from `data/delivered.sqlite3`.
 
-| Field | Meaning |
-|---|---|
-| `{n}` or `{n:03d}` | Batch number, optionally zero-padded |
-| `{stem}` | Original filename without its last extension |
-| `{ext}` | Original last extension, **including the dot** |
-| `{date}` | Message date in UTC, `YYYY-MM-DD` |
-| `{chat}` | Source group/channel title |
-| `{id}` | Source message ID |
+- A source item is recorded only after the final output is successfully sent to your control bot chat. Sending a ZIP successfully records all its members together.
+- Interrupted ZIP streams are **not** marked complete. A retry restarts the ZIP stream from the beginning; byte-level resume is not implemented.
+- Receipts identify the account, source, message, and media identity—not duplicate bytes across different messages/chats. Reposts may still be downloaded.
+- Manual phone/browser downloads and deliveries from versions before v1.3 are unknown.
+- Replaced media is treated as new; media changed after scanning requires a fresh scan before delivery.
+- `/clear` removes the queue and legacy working files, not receipts or login sessions.
+- To re-download intentionally: `/skipdone off`, then scan again. Turn it back on afterward. `/next` requires skipping on; `/save` with skipping off deliberately allows repeating the current prefix.
+- A network interruption/crash after Telegram accepts a final send but before its receipt is committed can cause a duplicate on retry. Exactly-once delivery is not guaranteed.
 
-Keep `{ext}` in your pattern if you want the extension preserved. An individual rename must include the desired extension. Filename changes do not convert file formats. Invalid filesystem characters are replaced; duplicate names receive ` (2)`, ` (3)`, etc. Long filenames are shortened safely.
+## Limits, implementation, and security
 
-Pattern examples:
-
-```text
-/pattern Training_{n:03d}{ext}
-/pattern {date}_{stem}{ext}
-/pattern {chat}_{n:04d}_{stem}{ext}
-```
-
-Setting a new pattern resets individual overrides so it applies to the whole batch.
-
-### Rename one item or replace text across the batch
-
-```text
-/rename 3 Module 03 - Practice.pdf
-/resetname 3
-/replace Old Course | New Course
-```
-
-Use the item's number from `/preview`. `/replace` is literal and case-sensitive; it works on current planned names, including extensions, and creates overrides for the entire batch. Spaces surrounding `|` are trimmed. An empty replacement is allowed. Avoid replacing extensions unintentionally.
-
-For large previews:
-
-```text
-/preview 2
-/preview full
-```
-
-The second command exports a CSV containing every original name, output name, size, date, and message ID. Spreadsheet formula-like filenames are escaped in this preview.
-
-### Save as ZIP — or individual files
-
-```text
-/zip on
-/save
-```
-
-Tap the download confirmation. This is one confirmation for the active file batch, not one selection per file; `/batchsize` determines its maximum file count. The service downloads the batch, verifies reported sizes, creates ZIP archive(s), then sends them into your private bot chat. ZIPs use STORE mode (no recompression) because most media is already compressed; packaging is provided, but size reduction is not promised.
-
-For separate renamed files instead:
-
-```text
-/zip off
-/save
-```
-
-All documents are sent automatically. Large output sets can take time due to Telegram rate limits. You still decide where to save them on your device; a bot cannot silently write to iPhone Files or your browser's Downloads folder.
-
-**On iPhone:** open the received ZIP and use Share → Save to Files; expand it in Files if needed. Exact menus depend on Telegram/iOS versions.
-
-**On Telegram Web:** use the download control on the received ZIP. Your browser controls the final save location.
+- Defaults: **10,240 MiB total raw batch bytes**, **1,900 MiB per file/output**, **5,000 queued files**, **100,000 scanned messages**. `all` means within these caps, not unlimited history. Warnings report scan caps.
+- ZIP output must fit the smaller of `MAX_FILE_MB` and the conservative MTProto cap of **4,000 × 512 KiB** (about 1.95 GiB), including ZIP overhead. Higher configuration values cannot bypass the implementation/API cap. If too large, reduce `/batchsize` or the scan window. No automatic splitting occurs in ZIP mode.
+- Files are streamed into a standard classic ZIP with UTF-8 names, STORE mode, trailing CRC/size data descriptors, and a small in-memory central directory. No ZIP64 is needed under the output cap. Most media is already compressed; size reduction is not promised.
+- Exact source sizes must be known from Telegram metadata. Before/during transfer, changed or mismatched sizes stop the job rather than sending a knowingly incomplete archive.
+- Transfer parts are uploaded through MTProto as the ZIP is produced; no source bytes are written through a tempfile, full `BytesIO`, or media cache by this application. Telegram may keep unfinished uploaded parts temporarily subject to its own expiry; the service cannot promise deletion of those remote parts.
+- RAM use includes Python/Telethon/network buffers and central-directory metadata; it is not literally a single 512 KiB allocation. The pipeline bounds content buffers independently of total archive size. The OS can page process memory to disk.
+- `/zip off` streams renamed separate documents instead, without local media files. Empty individual documents must be packaged with ZIP mode. Receipts in separate mode are committed after each successful document send.
+- Telegram's upload/download/account limits, connection conditions, flood waits, and source access still apply. Short flood waits are handled by Telethon; long waits are reported. Do not create parallel workers or repeatedly retry to evade restrictions.
+- Your `.env` and `data/account.session`/`bot.session` files grant sensitive access. Keep the whole data directory private and out of public repositories/backups. The bot is owner-only in private chats, not a multi-user service. Host encryption, OS permissions, logs, and trusted infrastructure remain your responsibility.
+- Outputs are additional Telegram cloud-chat copies, **not end-to-end encrypted secret-chat messages**. Use only for content you are authorized to save.
+- To retire the service: stop it, terminate its account authorization in Telegram **Settings → Devices**, revoke its bot token through **@BotFather**, and remove local secrets on the trusted host. Changing `.env` alone does not revoke existing sessions.
+- New transfers create no local media leftovers. `/purgetemp` deletes temporary download folders left by old versions without clearing your queue/receipts. `KEEP_HOURS` only controls legacy-folder housekeeping, checked hourly/at startup/before jobs. Old files remain until cleanup runs or you purge them.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `/sources [search text]` | List main + archived groups/channels/bots; search title or username |
-| `/source LINK_OR_USERNAME` | Select a group, channel, or bot by username/link |
-| `/account` | Identify the signed-in personal account |
-| `/scan [N\|all\|START END]` | Collect all files in a history window |
-| `/pattern PATTERN` | Apply a bulk naming template |
-| `/preview [page\|full]` | Preview names or export CSV |
-| `/rename N filename.ext` | Override one filename |
+| `/sources [text]` | List/search main + archived groups/channels/bots |
+| `/source LINK_OR_USERNAME` | Select a source directly |
+| `/account` | Verify signed-in account without its phone number |
+| `/scan [N\|all\|START END]` | Build a queue from a message window |
+| `/pattern PATTERN` | Set a bulk name pattern; reset overrides |
+| `/preview [page\|full]` | Preview queue or export CSV |
+| `/rename N filename.ext` | Override one queue filename |
 | `/resetname N` | Remove one override |
-| `/replace old text \| new text` | Replace text in current output names |
-| `/zip on` / `/zip off` | Choose ZIP or separate documents |
-| `/save` | Review and confirm the next pending batch |
-| `/batchsize [N\|all]` | Set/show maximum files per download job |
-| `/next` | Confirm next batch from the existing queue (skipdone on) |
-| `/downloadall [N\|all\|START END]` | Scan and confirm next batch, respecting batchsize |
-| `/skipdone on` / `/skipdone off` | Enable/disable skipping recorded completed files |
-| `/history` | Count persisted completion receipts |
-| `/status` | Current operation and preferences |
-| `/cancel` | Stop current work; keep the batch plan |
-| `/clear` | Clear batch plan and local working files |
+| `/replace old \| new` | Replace text across planned names |
+| `/batchsize [N\|all]` | Show/set maximum files per job |
+| `/zip on` / `/zip off` | One streaming ZIP or separate documents |
+| `/downloadall [N\|all\|START END]` | Scan and offer the next batch confirmation |
+| `/save` | Confirm next batch from current queue |
+| `/next` | Advance current queue; requires skipdone on |
+| `/skipdone on` / `/skipdone off` | Skip/allow recorded completions |
+| `/history` | Count completed source-item receipts |
+| `/status` | Current stage, queue, preferences, storage mode |
+| `/cancel` | Stop active work; keep queue/receipts |
+| `/purgetemp` | Remove old-version media folders, keeping queue |
+| `/clear` | Clear queue/overrides and legacy media; keep receipts/preferences |
 | `/help` | Show usage |
-
-## Limits, storage, and privacy
-
-- Default caps: **10,240 MiB per batch**, **1,900 MiB per individual file or output ZIP**, **5,000 files**, and **100,000 scanned messages**. These are configurable in `.env`, not a way to bypass Telegram's limits. Account, API, network, and Telegram restrictions still apply; increasing a cap does not guarantee upload support.
-- This uses Telegram's MTProto API through Telethon for the account and bot, not a public HTTP Bot API download endpoint. Live transfer limits must still be verified with your own account and bot.
-- Downloading and sending consumes **server bandwidth** in both directions, then device bandwidth when you save the result. ZIP output temporarily requires roughly twice the reported batch size in free disk space, plus margin.
-- Telegram may request flood-wait pauses. Short waits are handled by Telethon; longer waits are reported. Do not repeatedly retry or create parallel workers to evade limits.
-- Protected-content groups/channels are labeled but cannot be selected for export; the bot does not bypass content protections, memberships, or deleted/unavailable messages. Only save content you are authorized to save.
-- Source access is rechecked before downloads. If an item becomes unavailable or fails its size check, delivery stops rather than silently omitting it. This is not a continuous mirror or a backup guarantee.
-- The bot does not track files downloaded manually on another device. Since v1.3, it records its own completed deliveries and skips those source items when `/skipdone on`. Byte-level resume and cross-message/content-checksum deduplication are not implemented.
-- One active operation and one source per batch; bot commands/buttons are not automated. No scheduler, permanent auto-watch, link downloader, or public multi-user access is included.
-- Settings and the filename plan persist in `data/state.json`. **The account session in `data/account.session` gives access to your account.** The bot session, `.env`, and whole data directory must remain private. Never commit or upload them. Encryption at rest is the host's responsibility.
-- Successful working files are deleted immediately. Failed/cancelled working files are retained for inspection and removed by hourly housekeeping after `KEEP_HOURS` (default 24), or at startup/before the next save. While running, removal can be up to one housekeeping interval later; while stopped, cleanup waits until restart. `/clear` removes local batch files immediately when idle. Failed jobs are not resumed automatically.
-- `/clear` does not delete the account session, settings, source messages, or outputs already sent to Telegram. Files sent into a bot chat are additional copies stored by Telegram; these are **not end-to-end encrypted secret-chat messages**.
-- To stop account access, stop the service and terminate its authorization in Telegram **Settings → Devices**. To revoke bot access, revoke its token with **@BotFather**. Delete local session files on your trusted host when retiring the service; changing `.env` alone does not remove existing sessions.
 
 ## Troubleshooting
 
-**I only have an iPhone and Telegram Web. Where does it run?**  
-On an always-on trusted computer or VPS. Neither Telegram Web nor the iPhone app can host this Python service by itself. You only need the phone/browser for bot controls after setup. No hosted service or account has been provisioned by this code package.
+**Still seeing “Not enough disk space. Need approximately …”?**  
+That message no longer exists in v1.5's transfer path. Stop older processes, copy the entire new `app` folder into the project you actually run, restart with its `.venv` Python, and check `/status` for RAM streaming. Small session/database writes can still fail if the system disk is completely full.
 
-**My group is missing.**  
-Run `/account` and confirm it is the account that belongs to the group. Run `/sources` without a filter and browse its pages, or search by title/username. If still missing, use `/source` with its username or a current private invite link. Protected sources are now shown with a label but remain non-exportable. Listing is a best-effort view of what Telegram returns, not proof of all memberships.
+**Old downloads are consuming Windows disk.**  
+After updating, send `/purgetemp` while idle. It removes old temporary media only, retaining your queue, account session, and receipts. Do not delete the entire data folder.
 
-**`Account not authorized`.**  
-Run the login command in the same environment and data directory as the bot. Docker and local installs use different data locations by default.
+**`ModuleNotFoundError: telethon`.**  
+Install requirements and run the bot with the same `.venv` Python executable. Plain `python` might point to another environment.
 
-**No files were collected.**  
-The latest messages may be text-only. Expand the history window or choose a date range. Bots cannot retrieve content your account can no longer access.
+**The account session belongs to a bot.**  
+Stop the process, remove only `account.session` and its journal files from your configured data directory, then run the login command with your personal phone number. Do not remove `.env`, `bot.session`, or receipts.
 
-**`MAX_FILE_MB` or `MAX_BATCH_MB` error.**  
-Use a smaller date range. If a file fits the file cap but ZIP headers push it over, try `/zip off`. Only increase limits after confirming Telegram supports the transfer and your server has enough storage.
+**Missing source or no attachments.**  
+Check `/account`, search `/sources`, or use `/source @username`. Expand the message window/date range. In bot chats only received actual attachments count; links/buttons alone do not.
 
-**A transfer was interrupted.**  
-Use `/status`, then `/save` to restart. Downloads restart from scratch. Already recorded completed outputs are skipped on retry with `/skipdone on`. If sending succeeded but the receipt could not be committed, a duplicate remains possible. Use `/clear` to remove incomplete local downloads, then re-scan if needed.
+**ZIP over upload cap.**  
+Use `/batchsize 5` or another smaller value, then `/save`. The queue is preserved. Reducing disk usage is not a remedy here; the constraint is archive upload size.
 
-**I changed my bot/account credentials.**  
-Stop the service first. Existing session files remain authorized until revoked; log out/revoke the old sessions and remove the relevant local session files before signing in with different credentials.
+**Transfer interrupted.**  
+Use `/status`, then `/save` to retry. Unfinished ZIPs restart from scratch. Receipts are written after final delivery only; inspect the chat for duplicates if sending may have succeeded just before failure.
 
-## Development and verification
+## Local verification and layout
 
 ```bash
-python -m unittest discover -s tests -v
+python -W error::ResourceWarning -m unittest discover -s tests -v
 python -m compileall -q app tests
 ```
 
-The 81-test suite covers persistent per-job file limits, queue preservation, next-batch advancement without repeats/renumbering, active-batch-only preflight, exhausted queues, stale confirmation rejection, persistent receipt restart/idempotency, skip-on/skip-off behavior, partial-delivery retries, stable retry filenames, download-all confirmation, changed-media detection, bot chat discovery and direct selection, incoming-only bot-file scanning, control-bot exclusion, personal-chat exclusion, main/archive discovery, deduplication, username search, account identification, direct link selection, membership/protection checks, no-auto-join behavior, filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
+98 local tests passed at packaging. They cover source discovery, owner-only control, naming, queue/batch progression, receipt persistence, streaming ZIP CRC/size/readability, small/big upload part handling, cancellation cleanup, no-media-file disk writes, and failures before final delivery.
 
-**Verification scope:** automated local tests use mocked Telegram transfers. No live account sign-in, real group scan, real Telegram upload, Docker build, or iPhone UI test is claimed. Test with a small non-sensitive group and a few files before a large batch.
-
-### Project layout
+A synthetic **64 MiB** ZIP pipeline test verifies under **8 MiB peak traced Python allocations** for the generator/uploader with a non-retaining mock sink. This is not a whole-process RSS measurement or a live network memory benchmark. ZIPs are verified with Python's standard ZIP reader. **Live Telegram transfers, Docker builds, iPhone extraction, and receiving-client automatic downloads have not been tested here.** Start with one small non-sensitive attachment and verify the result before a large batch.
 
 ```text
-app/bot.py       Telegram commands, group scanning, downloads, ZIPs, delivery
-app/core.py      Filename validation and batch planning
-app/ledger.py    Durable SQLite completion receipts
-app/config.py    Environment configuration and limits
-app/login.py     Trusted-terminal account authentication
-.env.example     Configuration template (no secrets)
-compose.yaml     Optional Docker deployment
-Dockerfile       Python runtime image
-tests/           Offline automated tests
+app/bot.py       Telegram UI, source scans, queue, delivery orchestration
+app/core.py      Safe filenames, pattern planning, media identity
+app/streaming.py Bounded-buffer ZIP generation and MTProto upload
+app/ledger.py    SQLite completion receipts
+app/config.py    Configuration and safety caps
+app/login.py     Trusted-terminal personal account authentication
+tests/           Offline unit/integration tests (Telegram mocked)
 ```
