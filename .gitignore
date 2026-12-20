@@ -1,6 +1,46 @@
+# Credentials (track only the sample templates)
 .env
-.venv/
-data/
+.env.*
+!.env.example
+!.env.template
 *.session*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Telegram authorization, entity caches, filenames, links and ZIP checkpoints
+/data/
+**/zip-checkpoints/
+*.sqlite
+*.sqlite3
+*.db
+
+# Python / test output
+.venv/
+venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.egg-info/
+build/
+dist/
+test-results*.txt
+*.log
+
+# Downloaded media, exported repository bundles, and release packages
+/batches/
+*.bundle
+*.zip
+
+# Editor / operating-system local state
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini

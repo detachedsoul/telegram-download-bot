@@ -1,0 +1,36 @@
+name: Offline tests and source checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Check all committed source history for common secret patterns
+        run: python scripts/check_no_secrets.py --history
+      - name: Check syntax
+        run: python -m compileall -q app tests scripts
+      - name: Run offline tests (no Telegram credentials needed)
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
