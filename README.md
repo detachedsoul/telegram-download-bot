@@ -8,31 +8,6 @@ Default data path:
 
 The laptop fetches the original attachments once, applies filename patterns inside a streaming ZIP, and relays it to your phone. **The ZIP is not uploaded back to Telegram in Wi-Fi mode.** The computer remains necessary as the online relay.
 
-## GitHub publication and commits
-
-See **[GITHUB_SETUP.md](GITHUB_SETUP.md)** to clone the supplied Git bundle and push
-`main` and release tags to your own empty repository. **Upload/clone the Git history,
-not just the source snapshot, if you want the commits to appear on GitHub.**
-
-The release commits v1.0–v1.8 were reconstructed from saved snapshots now; they are
-not original historical commits and were not backdated. See
-[RELEASE_HISTORY.md](RELEASE_HISTORY.md). No software license was selected on your
-behalf; choose one before granting open-source reuse rights.
-
-GitHub hosts this **source code**, not your running personal-account bot. Keep the
-service and private login data on your Windows host for local Wi-Fi downloads.
-Read [SECURITY.md](SECURITY.md) before publishing and
-[CONTRIBUTING.md](CONTRIBUTING.md) before making changes. `.env`, sessions, runtime
-links/checkpoints, downloaded media, and databases must never be committed.
-
-## Read this first
-
-- For an existing installation, follow **UPGRADE.md**. Replace the entire `app` folder. If upgrading from before v1.6, also install the updated requirements (including `aiohttp`). Set `LAN_LINK_MINUTES=0` in your existing `.env` for no automatic link expiry.
-- Both devices must be mutually reachable on **trusted shared Wi-Fi**. Guest/client isolation, VPNs, and Windows firewall settings can block it. Matching network names alone is not proof of connectivity.
-- No application-created media files or complete in-RAM archive. Small login sessions, settings, cached entity data, receipt databases, and resumable ZIP checkpoints remain on disk. Python/the OS still need ordinary system resources; OS paging is outside the application's control.
-- **Chrome is supported as your receiving browser.** Open the direct download link in Chrome, not Telegram’s in-app preview. Chrome/iOS controls saving, partial-file retention, and its Resume/Retry UI; a default-browser setting alone does not guarantee resumability. The bot cannot silently change device settings, force permanent saving, or force Chrome to retain a partial file.
-- HTTP bearer links are for trusted private LANs, not public hosting. Anyone who obtains a valid link and can reach the service can download that batch. Never port-forward, tunnel, or publicly proxy it.
-
 ## Features
 
 - Accessible group/channel and private bot-chat sources; no ownership of the source bot needed.
