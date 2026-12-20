@@ -25,7 +25,7 @@ def forbidden_path(value: str) -> bool:
     if name in {'.env.example', '.env.template'}:
         return False
     return (name == '.env' or name.startswith('.env.') or '.session' in name
-            or any(part.lower() in {'data', 'zip-checkpoints', '.venv'} for part in path.parts)
+            or any(part.lower() in {'data', 'downloads', 'zip-checkpoints', '.venv'} for part in path.parts)
             or path.suffix.lower() in {'.sqlite', '.sqlite3', '.db', '.pem', '.key', '.p12', '.pfx'})
 
 

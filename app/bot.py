@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import time
 from datetime import datetime, timedelta, timezone
@@ -48,11 +49,13 @@ Individual changes (number comes from /preview):
 /history — count recorded completed files
 /account — check the signed-in personal account
 /source @username — select a group, channel, or bot directly
-/delivery wifi|telegram — local Wi-Fi link (default) or Telegram upload
+/delivery wifi|laptop|telegram — Wi-Fi ZIP link (default), save on this computer, or Telegram upload
+/savedir [PATH|default] — show/choose the folder used by /delivery laptop
 /purgetemp — delete old-version temporary media without clearing the queue
 /status · /cancel · /clear · /help
-Transfers stream through RAM. No downloaded media/complete ZIP is stored locally.
-Wi-Fi mode: open the local ZIP link in Chrome; no ZIP upload to Telegram.
+Wi-Fi and Telegram modes stream through RAM (no saved media files).
+Wi-Fi mode: open the local ZIP link in Chrome on the same trusted Wi-Fi; no ZIP upload to Telegram.
+Laptop mode (/delivery laptop): saves one ZIP (/zip on) or separate files (/zip off) to a folder on the computer running this bot. Saves use disk space and are never removed by /clear or KEEP_HOURS cleanup.
 Telegram mode: receiving client controls automatic downloading; saving is manual.
 
 Fields: {n:03d}, {stem}, {ext}, {date}, {chat}, {id}.
@@ -77,7 +80,7 @@ class BatchBot:
         self.ledger = DeliveryLedger(config.data / "delivered.sqlite3")
         self.state_path = config.data / "state.json"
         self.state = {"source": None, "items": [], "pattern": DEFAULT_PATTERN,
-                      "overrides": {}, "zip": True, "skip_done": True, "batch_size": None, "delivery": "wifi", "selected_ids": None, "revision": 0}
+                      "overrides": {}, "zip": True, "skip_done": True, "batch_size": None, "delivery": "wifi", "selected_ids": None, "local_dir": None, "revision": 0}
         if self.state_path.exists():
             self.state.update(json.loads(self.state_path.read_text(encoding="utf-8")))
         self.sources = []
@@ -162,7 +165,7 @@ class BatchBot:
         try:
             await coroutine
         except asyncio.CancelledError:
-            await self.say("Cancelled. Previously delivered files remain in this chat. Use /save to retry the batch.")
+            await self.say("Cancelled. Already completed deliveries remain saved/recorded; unfinished temporary files were cleaned up where applicable. Use /save to retry remaining files.")
         except errors.FloodWaitError as exc:
             await self.say(f"Telegram requested a {exc.seconds}-second pause. Try again later; do not repeatedly retry.")
         except Exception as exc:
@@ -402,8 +405,55 @@ class BatchBot:
         label = "Download all pending files" if self.state["batch_size"] is None else f"Download next {selected} file(s)"
         if self.state["delivery"] == "wifi":
             label = f"Create Wi-Fi ZIP link ({selected} files)"
-        await self.say(f"Ready: {selected} files in this download batch · {human(total)}{note}\n{remaining} additional file(s) stay queued for later.\nSource: {self.state['source']['title']}\nDelivery: {self.state['delivery']}\nOutput: {'one streaming ZIP' if self.state['zip'] else 'streamed separate documents'}\nOne confirmation downloads this batch automatically—no clicking each file. Use /next after it finishes for the next batch (requires /skipdone on). This streams through RAM, not media files on disk, and uses bandwidth in both directions. Only download content you have permission to save.",
-                       buttons=[[Button.inline(label, f"run:{self.state['revision']}".encode())], [Button.inline("Not now", b"dismiss")]])
+        if self.state["delivery"] == "laptop":
+            label = f"Save ZIP to laptop ({selected} files)" if self.state["zip"] else f"Save {selected} file(s) to laptop"
+            output = "one ZIP file" if self.state["zip"] else "separate files (planned names)"
+            body = (f"Ready: {selected} files in this batch · {human(total)} raw size{note}\n{remaining} additional file(s) stay queued for later.\n"
+                    f"Source: {self.state['source']['title']}\nDelivery: laptop (saved on the computer running this bot)\nFolder: {self.local_dir()}\n"
+                    f"Output: {output}\nConfirm to download from Telegram and write to that folder. Existing files are never overwritten. Unfinished .part files are removed on error/cancel; receipts are recorded only after files are finalized. Saved files stay on disk until you delete them (/clear, /purgetemp, and KEEP_HOURS cleanup do not touch them). Fetches from Telegram once with no upload back to Telegram. Only download content you have permission to save.")
+        else:
+            body = (f"Ready: {selected} files in this download batch · {human(total)}{note}\n{remaining} additional file(s) stay queued for later.\n"
+                    f"Source: {self.state['source']['title']}\nDelivery: {self.state['delivery']}\nOutput: {'one streaming ZIP' if self.state['zip'] else 'streamed separate documents'}\n"
+                    "One confirmation downloads this batch automatically—no clicking each file. Use /next after it finishes for the next batch (requires /skipdone on). This streams through RAM, not media files on disk, and uses bandwidth in both directions. Only download content you have permission to save.")
+        await self.say(body, buttons=[[Button.inline(label, f"run:{self.state['revision']}".encode())], [Button.inline("Not now", b"dismiss")]])
+
+    def local_dir(self) -> Path:
+        configured = self.state.get("local_dir") or self.cfg.local_download_dir or "./downloads"
+        return Path(configured).expanduser().resolve()
+
+    def validate_local_target(self, target: Path) -> Path:
+        target = target.resolve()
+        data_root = self.cfg.data.resolve()
+        if target == data_root or data_root in target.parents:
+            raise ValueError(f"Laptop downloads must be saved outside DATA_DIR ({data_root}) so they never mix with sessions, receipts, or legacy temp folders. Use a normal folder such as Downloads.")
+        if target.parent == target:
+            raise ValueError("Choose a specific folder (for example your Downloads folder), not the whole drive root.")
+        return target
+
+    def checked_local_dir(self) -> Path:
+        return self.validate_local_target(self.local_dir())
+
+    @staticmethod
+    def ensure_local_folder(target_dir: Path):
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"Cannot create laptop download folder {target_dir}: {exc.strerror or type(exc).__name__}. Check permissions or choose another folder with /savedir.") from exc
+        if not target_dir.is_dir():
+            raise ValueError(f"Laptop download location is not a folder: {target_dir}")
+
+    @staticmethod
+    def available_path(directory: Path, name: str) -> Path:
+        name = safe_name(name)
+        stem, suffix = Path(name).stem, Path(name).suffix
+        index = 1
+        while True:
+            candidate = name if index == 1 else safe_name(f"{stem} ({index}){suffix}")
+            path = directory / candidate
+            if os.path.lexists(path):
+                index += 1
+                continue
+            return path
 
     def preflight(self):
         items = self.batch_items()
@@ -416,9 +466,22 @@ class BatchBot:
             if item.size > self.cfg.max_file_bytes:
                 raise ValueError(f"Item {n} exceeds MAX_FILE_MB ({human(self.cfg.max_file_bytes)}). Narrow the batch or adjust the limit only if Telegram supports it. No files were downloaded.")
         names = self.batch_names()
-        wifi = self.state["delivery"] == "wifi"
+        delivery = self.state["delivery"]
+        wifi = delivery == "wifi"
+        laptop = delivery == "laptop"
         if wifi and not self.state["zip"]:
-            raise ValueError("Wi-Fi delivery sends one ZIP. Use /zip on, or deliberately choose /delivery telegram for separate documents.")
+            raise ValueError("Wi-Fi delivery sends one ZIP. Use /zip on, or deliberately choose /delivery telegram or /delivery laptop for separate files.")
+        if laptop:
+            needed = zip_size([Member(item, name) for item, name in zip(items, names)]) if self.state["zip"] else sum(item.size for item in items)
+            target_dir = self.checked_local_dir()
+            self.ensure_local_folder(target_dir)
+            try:
+                free = shutil.disk_usage(target_dir).free
+            except OSError as exc:
+                raise ValueError(f"Cannot check free space in laptop download folder {target_dir} ({type(exc).__name__}).") from exc
+            if free < needed:
+                raise ValueError(f"Laptop download needs {human(needed)} free in {target_dir}, but only {human(free)} is free. Reduce /batchsize, free up disk space, or use /savedir PATH.")
+            return total
         output_limit = min(self.cfg.lan_max_zip_bytes, 0xffffffff - 1) if wifi else min(self.cfg.max_file_bytes, MAX_UPLOAD_BYTES)
         if self.state["zip"]:
             archive_bytes = zip_size([Member(item, name) for item, name in zip(items, names)])
@@ -426,7 +489,7 @@ class BatchBot:
                 raise ValueError(f"One ZIP would be {human(archive_bytes)}, above the output cap ({human(output_limit)}). Reduce /batchsize or scan a smaller window. No media is stored on disk.")
         elif any(item.size <= 0 or item.size > output_limit for item in items):
             raise ValueError("Separate documents must be nonempty and fit the streaming upload cap. Use /zip on for empty files, or reduce the file size.")
-        # No media disk-space check: only bounded RAM and network are used.
+        # Wi-Fi and Telegram modes use bounded RAM and network only, not media storage on disk.
         return total
 
     def cleanup_expired(self):
@@ -467,6 +530,8 @@ class BatchBot:
     async def deliver(self):
         if self.state["delivery"] == "wifi":
             return await self.create_wifi_link()
+        if self.state["delivery"] == "laptop":
+            return await self.deliver_laptop()
         return await self.deliver_telegram()
 
     async def create_wifi_link(self):
@@ -593,6 +658,105 @@ class BatchBot:
             await self.say(f"Transfer stopped. {sent} output(s) were confirmed sent before the interruption. Recorded completions will be skipped on retry with /skipdone on. No downloaded media is retained locally. Retry starts a new stream; a send interrupted before receipt recording can cause a duplicate.")
             raise
 
+    async def write_local_file(self, directory: Path, name: str, chunks, expected: int) -> Path:
+        """Stream one file to a hidden .part file, verify its size, then rename without overwriting."""
+        final_path = self.available_path(directory, name)
+        while True:
+            part_name = f".{secrets.token_hex(6)}-{safe_name(final_path.name, max_bytes=150)}.part"
+            part_path = directory / part_name
+            if not os.path.lexists(part_path):
+                break
+        written = 0
+        finalized = False
+        try:
+            with part_path.open("xb") as handle:
+                try:
+                    os.chmod(part_path, 0o600)
+                except OSError:
+                    pass
+                async with aclosing(chunks) as source:
+                    async for chunk in source:
+                        if not chunk:
+                            continue
+                        written += len(chunk)
+                        if written > expected:
+                            raise ValueError(f"Size check failed for {name}: more bytes arrived than expected. Incomplete file was not saved.")
+                        handle.write(chunk)
+            if written != expected:
+                raise ValueError(f"Size check failed for {name} ({written} of {expected} bytes written). Incomplete file was not saved.")
+            if os.path.lexists(final_path):
+                final_path = self.available_path(directory, name)
+            os.rename(part_path, final_path)
+            finalized = True
+            return final_path
+        finally:
+            if not finalized:
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    async def deliver_laptop(self):
+        """Opt-in delivery: save one ZIP or separate files to disk on the host running the bot."""
+        self.cleanup_expired()  # Only legacy folders inside work_root; never touches saved downloads.
+        self.remove_completed()
+        if not self.state["items"]:
+            await self.say("All items in this batch are already completed. Nothing to download.")
+            return
+        self.preflight()
+        target_dir = self.checked_local_dir()
+        entity = await self.source_entity()
+        items = self.batch_items()
+        names = self.batch_names()
+        members = [Member(item, name) for item, name in zip(items, names)]
+        source_id = self.state["source"]["id"]
+        saved_paths = []
+        saved_bytes = 0
+        recorded = 0
+        try:
+            if self.state["zip"]:
+                positions = {member.item.message_id: n for n, member in enumerate(members, 1)}
+                def reader(member):
+                    return self.read_member(entity, member, positions[member.item.message_id], len(members))
+                name = safe_name(f"{self.state['source']['title']}_{items[0].message_id}-{items[-1].message_id}.zip")
+                size = zip_size(members)
+                await self.progress(f"Saving one ZIP on this computer · {len(items)} files · {human(size)}", True)
+                saved_paths.append(await self.write_local_file(target_dir, name, stream_zip(members, reader), size))
+                saved_bytes = size
+                self.ledger.mark_delivered(self.owner, source_id, items)
+                recorded = len(items)
+            else:
+                for n, member in enumerate(members, 1):
+                    saved_path = await self.write_local_file(
+                        target_dir, member.name, self.read_member(entity, member, n, len(members)), member.item.size)
+                    saved_paths.append(saved_path)
+                    saved_bytes += member.item.size
+                    self.ledger.mark_delivered(self.owner, source_id, [member.item])
+                    recorded += 1
+                    await self.progress(f"Saved on laptop/host {n}/{len(members)} · {member.name} · {human(saved_bytes)}")
+            self.phase = "Idle"
+            remaining = self.pending_count()
+            keep_note = ("Saved files stay on disk until you delete them — /clear, /purgetemp, and KEEP_HOURS cleanup do not remove them. "
+                         "This downloads from Telegram once with no upload back to Telegram.")
+            if self.state["zip"]:
+                message = (f"Saved on the computer running this bot:\n{saved_paths[0]}\n\n{len(items)} files in one verified ZIP ({human(saved_bytes)}). "
+                           f"{remaining} file(s) remain pending. Use /next with /skipdone on for the next batch.\n{keep_note}")
+            else:
+                sample = "\n".join(f"- {path.name}" for path in saved_paths[:5])
+                extra = f"\n… and {len(saved_paths) - 5} more" if len(saved_paths) > 5 else ""
+                message = (f"Saved {len(saved_paths)} file(s) ({human(saved_bytes)}) on the computer running this bot in:\n{target_dir}\n{sample}{extra}\n\n"
+                           f"{remaining} file(s) remain pending. Use /next with /skipdone on for more.\n{keep_note}")
+            try:
+                await self.say(message)
+            except Exception:
+                log.warning("Could not send laptop completion notice; local files were saved.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__} (check folder permissions, free space, and connection)"
+            raise ValueError(f"Laptop download stopped: {reason}\nFolder: {target_dir}\nCompleted item(s) marked complete before stopping: {recorded}. "
+                             "Any unfinished .part file was removed; already finalized files were kept. Use /save to retry (keep /skipdone on to avoid repeating completed items).") from exc
+
     async def command(self, event):
         if not event.is_private or event.sender_id != self.owner:
             return
@@ -612,12 +776,13 @@ class BatchBot:
                 return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly group/channel history and bot chat files available to this account can be used. Phone number is not displayed.")
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
-                return await self.say(f"{self.phase}\nWi-Fi ZIP HTTP resume: enabled (v1.8)\nStorage: bounded RAM streaming; small resume checkpoints, no local media files\nDelivery: {self.state['delivery']}\nWi-Fi links waiting: {self.lan.waiting}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nSelected queue entries: {len(self.eligible_items())}\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+                storage = f"files saved to folder on this computer: {self.local_dir()}" if self.state["delivery"] == "laptop" else "bounded RAM streaming; small resume checkpoints, no saved media files"
+                return await self.say(f"{self.phase}\nWi-Fi ZIP HTTP resume: enabled (v1.8)\nStorage: {storage}\nDelivery: {self.state['delivery']}\nWi-Fi links waiting: {self.lan.waiting}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nSelected queue entries: {len(self.eligible_items())}\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
             if cmd == "/history":
                 source = self.state["source"]
                 total = self.ledger.count(self.owner)
                 here = self.ledger.count(self.owner, source["id"]) if source else 0
-                return await self.say(f"Completion receipts: {total} total, {here} in the selected source.\nA receipt means this service finished streaming the file to the browser or sent its Telegram output successfully; it cannot verify permanent device storage. Manual device downloads and runs before v1.3 are not known. Receipts identify source messages/media, not duplicate file bytes across chats.")
+                return await self.say(f"Completion receipts: {total} total, {here} in the selected source.\nA receipt means this service finished streaming the file to the browser, finalized it on disk in laptop mode, or sent its Telegram output successfully; only laptop mode verifies a local file on this computer (it cannot verify what a browser saved elsewhere). Manual device downloads and runs before v1.3 are not known. Receipts identify source messages/media, not duplicate file bytes across chats.")
             if cmd == "/cancel":
                 if self.busy():
                     self.task.cancel()
@@ -636,13 +801,45 @@ class BatchBot:
             elif cmd == "/downloadall":
                 self.launch(self.download_all(args))
             elif cmd == "/delivery":
-                if args.lower() not in ("wifi", "telegram"):
-                    raise ValueError("Use /delivery wifi (local ZIP link, default) or /delivery telegram (ZIP uploaded back to Telegram, extra internet traffic).")
-                self.state["delivery"] = args.lower()
-                if self.state["delivery"] == "wifi":
+                choice = args.lower()
+                if not choice:
+                    return await self.say(f"Current delivery: {self.state['delivery']}\n/delivery wifi — one streaming ZIP link over trusted private Wi-Fi (no local media/ZIP files saved on this computer).\n/delivery laptop — save one ZIP (/zip on) or separate files (/zip off) to disk on this computer, folder: {self.local_dir()}\n/delivery telegram — upload the ZIP (/zip on) or separate documents (/zip off) back to this bot chat (uses extra internet traffic, works from a cloud server).")
+                if choice not in ("wifi", "telegram", "laptop"):
+                    raise ValueError("Use /delivery wifi (local ZIP link, default), /delivery laptop (save on this computer), or /delivery telegram (upload back to Telegram).")
+                if choice == "laptop":
+                    self.checked_local_dir()  # Validate destination path before switching modes.
+                self.state["delivery"] = choice
+                if choice == "wifi":
                     self.state["zip"] = True
                 self.persist()
-                await self.say("Delivery set to Wi-Fi. Use /save, confirm, then open the private local ZIP link in Chrome. Both devices must share trusted Wi-Fi. ZIP mode enabled." if args.lower() == "wifi" else "Delivery set to Telegram. This uploads the result back to Telegram and may use substantially more internet/mobile data. Use /save to confirm.")
+                if choice == "wifi":
+                    message = "Delivery set to Wi-Fi. Use /save, confirm, then open the private local ZIP link in Chrome. Both devices must share trusted Wi-Fi. ZIP mode enabled."
+                elif choice == "laptop":
+                    folder = self.checked_local_dir()
+                    message = (f"Delivery set to Laptop/host disk. Files will be downloaded to:\n{folder}\n"
+                               f"Output: {'one ZIP' if self.state['zip'] else 'separate files'} (use /zip on or /zip off). Change folder with /savedir PATH. "
+                               "This saves real files on disk on the machine running the bot, checks free space, and never auto-deletes them with /clear or KEEP_HOURS. Use /save to review and confirm.")
+                else:
+                    message = "Delivery set to Telegram. This uploads the result back to Telegram and may use substantially more internet/mobile data. Use /save to confirm."
+                await self.say(message)
+            elif cmd == "/savedir":
+                value = args.strip()
+                if not value:
+                    return await self.say(f"Laptop download folder: {self.checked_local_dir()}\nUsed only by /delivery laptop (/save). Files saved here are not removed by /clear, /purgetemp, or KEEP_HOURS.\nSet: /savedir PATH (quote paths with spaces) · Reset to default: /savedir default")
+                if value.lower() == "default":
+                    self.validate_local_target(self.local_dir())
+                    saved = None
+                else:
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("\"", "'"):
+                        value = value[1:-1].strip()
+                    if not value or "\x00" in value:
+                        raise ValueError(r"Use /savedir PATH, for example /savedir C:\Users\you\Downloads\Batch (or quote paths with spaces).")
+                    target = self.validate_local_target(Path(value).expanduser().resolve())
+                    self.ensure_local_folder(target)
+                    saved = str(target)
+                self.state["local_dir"] = saved
+                self.persist()
+                await self.say(f"Laptop download folder saved: {self.local_dir()}\nApplies when delivery is laptop (/delivery laptop). Use /save to confirm a batch.")
             elif cmd == "/batchsize":
                 if not args:
                     return await self.say(f"Files per download batch: {self.state['batch_size'] or 'all'}. Set with /batchsize 20 or /batchsize all.")
@@ -723,10 +920,12 @@ class BatchBot:
                 if args.lower() not in ("on", "off"):
                     raise ValueError("Use /zip on or /zip off.")
                 if args.lower() == "off" and self.state["delivery"] == "wifi":
-                    raise ValueError("Wi-Fi mode delivers one ZIP. Keep /zip on, or choose /delivery telegram explicitly for separate files.")
+                    raise ValueError("Wi-Fi mode delivers one ZIP. Keep /zip on, or choose /delivery telegram or /delivery laptop explicitly for separate files.")
                 self.state["zip"] = args.lower() == "on"
                 self.persist()
-                await self.say(f"ZIP output is {args.lower()}. " + ("Each job sends one streaming ZIP. If it exceeds the upload cap, reduce /batchsize." if self.state["zip"] else "Files will be sent individually, all automatically."))
+                off_note = "Files will be saved individually on this computer with your planned names." if self.state["delivery"] == "laptop" else "Files will be sent individually, all automatically."
+                on_note = "Each job writes one ZIP on this computer (under classic ZIP's <4 GiB limit)." if self.state["delivery"] == "laptop" else "Each job sends one streaming ZIP. If it exceeds the upload cap, reduce /batchsize."
+                await self.say(f"ZIP output is {args.lower()}. " + (on_note if self.state["zip"] else off_note))
             elif cmd in ("/save", "/next"):
                 if args:
                     raise ValueError("Set the file count with /batchsize N, then use /save or /next without an argument.")

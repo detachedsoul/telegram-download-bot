@@ -6,6 +6,7 @@ class RepositorySafetyTests(unittest.TestCase):
     def test_credential_and_runtime_paths_are_blocked(self):
         for path in ('.env', '.env.local', 'account.session', 'bot.session-journal',
                      'data/wifi-links.json', 'custom/zip-checkpoints/token.json',
+                     'downloads/batch/file.mp4', 'custom/Downloads/file.pdf',
                      'account.sqlite3', 'key.pem', '.venv/config'):
             with self.subTest(path=path):
                 self.assertTrue(forbidden_path(path))

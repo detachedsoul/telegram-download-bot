@@ -6,8 +6,10 @@ services:
       DATA_DIR: /app/data
     volumes:
       - telegram-data:/app/data
+      - telegram-downloads:/app/downloads
     ports:
       - "${LAN_BIND_IP:-127.0.0.1}:${LAN_PORT:-8765}:${LAN_PORT:-8765}"
     restart: unless-stopped
 volumes:
   telegram-data:
+  telegram-downloads:
