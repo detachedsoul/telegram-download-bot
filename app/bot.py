@@ -36,7 +36,9 @@ Individual changes (number comes from /preview):
 /resetname 3
 /replace old text | new text — replace text in every planned name
 
-/downloadall — scan source history and confirm all pending downloads
+/batchsize N — set maximum FILES per download job; /batchsize all removes the count cap
+/next — confirm the next batch from the current queue
+/downloadall — scan source history and confirm the next pending batch
 /skipdone on|off — skip files delivered by this service (default on)
 /history — count recorded completed files
 /account — check the signed-in personal account
@@ -65,7 +67,7 @@ class BatchBot:
         self.ledger = DeliveryLedger(config.data / "delivered.sqlite3")
         self.state_path = config.data / "state.json"
         self.state = {"source": None, "items": [], "pattern": DEFAULT_PATTERN,
-                      "overrides": {}, "zip": True, "skip_done": True, "revision": 0}
+                      "overrides": {}, "zip": True, "skip_done": True, "batch_size": None, "revision": 0}
         if self.state_path.exists():
             self.state.update(json.loads(self.state_path.read_text(encoding="utf-8")))
         self.sources = []
@@ -88,6 +90,15 @@ class BatchBot:
 
     def items(self):
         return [Item(**item) for item in self.state["items"]]
+
+    def batch_items(self):
+        """Selected prefix only; remaining queue entries are never discarded."""
+        items = self.items()
+        limit = self.state["batch_size"]
+        return items[:limit] if limit is not None else items
+
+    def pending_count(self):
+        return sum(not self.was_delivered(item) for item in self.items())
 
     def was_delivered(self, item):
         source = self.state["source"]
@@ -320,6 +331,7 @@ class BatchBot:
         await self.say(f"Collected {len(found):,} pending files · {human(total)} reported size.\nSkipped {skipped:,} previously completed by this service (skipdone {'on' if self.state['skip_done'] else 'off'}).\nOrder: oldest first. Pattern: {self.state['pattern']}{warning}\nUse /preview, /pattern, /zip on, then /save.")
 
     async def preview(self, argument):
+        self.remove_completed()
         items = self.items()
         names = self.plan()
         if not items:
@@ -342,7 +354,7 @@ class BatchBot:
         except ValueError:
             raise ValueError("Use /preview, /preview 2, or /preview full.")
         page = min(page, (len(items)+9)//10)
-        lines = [f"Preview · page {page}/{(len(items)+9)//10} · {len(items)} files"]
+        lines = [f"Preview · page {page}/{(len(items)+9)//10} · {len(items)} queued files. Next download: first {len(self.batch_items())} file(s)."]
         for idx in range((page-1)*10, min(page*10, len(items))):
             lines.append(f"\n{idx+1}. {items[idx].original[:80]}\n→ {names[idx][:110]}")
         lines.append("\n/preview full exports all names. /rename NUMBER newname.ext changes one item.")
@@ -358,12 +370,15 @@ class BatchBot:
         if not self.state["items"]:
             return await self.say("No pending files in this scan/batch. Completed files were skipped if /skipdone is on. Use /history to see receipts, or scan a different window.")
         total = self.preflight()
+        selected = len(self.batch_items())
+        remaining = len(self.state["items"]) - selected
         note = f"\nSkipped {skipped} previously completed item(s)." if skipped else ""
-        await self.say(f"Ready: {len(self.state['items'])} pending files · {human(total)}{note}\nSource: {self.state['source']['title']}\nOutput: {'ZIP archive(s)' if self.state['zip'] else 'separate documents'}\nOne confirmation downloads every pending attachment automatically—no clicking each file. This uses server disk and bandwidth. Only download content you have permission to save.",
-                       buttons=[[Button.inline("Download all pending files", f"run:{self.state['revision']}".encode())], [Button.inline("Not now", b"dismiss")]])
+        label = "Download all pending files" if self.state["batch_size"] is None else f"Download next {selected} file(s)"
+        await self.say(f"Ready: {selected} files in this download batch · {human(total)}{note}\n{remaining} additional file(s) stay queued for later.\nSource: {self.state['source']['title']}\nOutput: {'ZIP archive(s)' if self.state['zip'] else 'separate documents'}\nOne confirmation downloads this batch automatically—no clicking each file. Use /next after it finishes for the next batch (requires /skipdone on). This uses server disk and bandwidth. Only download content you have permission to save.",
+                       buttons=[[Button.inline(label, f"run:{self.state['revision']}".encode())], [Button.inline("Not now", b"dismiss")]])
 
     def preflight(self):
-        items = self.items()
+        items = self.batch_items()
         if not items:
             raise ValueError("No files in the batch. Use /scan first.")
         total = sum(i.size for i in items)
@@ -425,7 +440,8 @@ class BatchBot:
             return
         self.preflight()
         entity = await self.source_entity()
-        items, names = self.items(), self.plan()
+        items = self.batch_items()
+        names = self.plan()[:len(items)]
         source_id = self.state["source"]["id"]
         item_by_name = dict(zip(names, items))
         import tempfile
@@ -481,7 +497,8 @@ class BatchBot:
                     delivered_items = [item_by_name[path.name]]
                 self.ledger.mark_delivered(self.owner, source_id, delivered_items)
             completed = True
-            await self.say(f"Done: {len(items)} files delivered as {len(outputs)} {'ZIP archive(s)' if self.state['zip'] else 'document(s)'}.\nDownload them here from Telegram Web or your iPhone. Source messages are unchanged. Completion receipts were saved. Future runs skip these source items with /skipdone on. /clear removes the plan, not receipts.")
+            remaining = self.pending_count()
+            await self.say(f"Done: {len(items)} files delivered as {len(outputs)} {'ZIP archive(s)' if self.state['zip'] else 'document(s)'}.\nDownload them here from Telegram Web or your iPhone. Source messages are unchanged. Completion receipts were saved. {remaining} pending file(s) remain in this scanned queue. Use /next to confirm the next batch with /skipdone on; use /downloadall to scan again. /clear removes the queue, not receipts.")
         except BaseException:
             if sent:
                 await self.say(f"Delivery stopped after {sent} outputs. Outputs confirmed in the completion ledger will be skipped on retry with /skipdone on. An interrupted send/receipt can still produce a duplicate; check the chat before retrying.")
@@ -513,7 +530,7 @@ class BatchBot:
                 return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly group/channel history and bot chat files available to this account can be used. Phone number is not displayed.")
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
-                return await self.say(f"{self.phase}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nBatch: {len(self.state['items'])} files\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+                return await self.say(f"{self.phase}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
             if cmd == "/history":
                 source = self.state["source"]
                 total = self.ledger.count(self.owner)
@@ -536,6 +553,18 @@ class BatchBot:
                 self.launch(self.scan(args))
             elif cmd == "/downloadall":
                 self.launch(self.download_all(args))
+            elif cmd == "/batchsize":
+                if not args:
+                    return await self.say(f"Files per download batch: {self.state['batch_size'] or 'all'}. Set with /batchsize 20 or /batchsize all.")
+                if args.lower() == "all":
+                    limit = None
+                elif args.isascii() and args.isdigit() and 1 <= int(args) <= self.cfg.max_files:
+                    limit = int(args)
+                else:
+                    raise ValueError(f"Use /batchsize N with a whole number from 1 to {self.cfg.max_files}, or /batchsize all. This counts FILES, not messages.")
+                self.state["batch_size"] = limit
+                self.persist()
+                await self.say(f"Files per download batch: {limit or 'all'}. Preference saved. Remaining files stay queued; /next advances after completed deliveries with /skipdone on. Use /downloadall to scan a source or /save for the current queue.")
             elif cmd == "/skipdone":
                 if args.lower() not in ("on", "off"):
                     raise ValueError("Use /skipdone on or /skipdone off. Off deliberately allows re-downloading completed items.")
@@ -581,7 +610,11 @@ class BatchBot:
                 self.state["zip"] = args.lower() == "on"
                 self.persist()
                 await self.say(f"ZIP output is {args.lower()}. " + ("Large batches are partitioned into separate standard ZIP files when necessary." if self.state["zip"] else "Files will be sent individually, all automatically."))
-            elif cmd == "/save":
+            elif cmd in ("/save", "/next"):
+                if args:
+                    raise ValueError("Set the file count with /batchsize N, then use /save or /next without an argument.")
+                if cmd == "/next" and not self.state["skip_done"]:
+                    raise ValueError("Use /skipdone on before /next so completed files are not repeated. /save with skipdone off deliberately allows re-downloading.")
                 await self.offer_save()
             elif cmd == "/clear":
                 self.state["items"], self.state["overrides"] = [], {}

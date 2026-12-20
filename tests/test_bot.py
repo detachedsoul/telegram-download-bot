@@ -395,6 +395,107 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.app.command(self.event('/history'))
         self.assertIn('2 total, 2 in the selected source', self.app.bot.send_message.call_args.args[1])
 
+    async def test_batchsize_command_sets_persistent_file_count(self):
+        import json
+        await self.app.command(self.event('/batchsize 20'))
+        self.assertEqual(self.app.state['batch_size'], 20)
+        self.assertEqual(json.loads(self.app.state_path.read_text())['batch_size'], 20)
+
+    async def test_batchsize_all_removes_count_limit(self):
+        self.app.state['batch_size'] = 1
+        await self.app.command(self.event('/batchsize all'))
+        self.assertIsNone(self.app.state['batch_size'])
+        self.assertEqual(len(self.app.batch_items()), 2)
+
+    async def test_invalid_batch_sizes_leave_setting_unchanged(self):
+        for argument in ('0', '-1', '1.5', 'abc', '101', '２０'):
+            await self.app.command(self.event('/batchsize ' + argument))
+            self.assertIsNone(self.app.state['batch_size'])
+            self.assertIn('whole number', self.app.bot.send_message.call_args.args[1])
+
+    async def test_batchsize_query_does_not_change_queue(self):
+        await self.app.command(self.event('/batchsize'))
+        self.assertEqual(len(self.app.state['items']), 2)
+        self.assertIn('Files per download batch: all', self.app.bot.send_message.call_args.args[1])
+
+    async def test_file_count_applies_to_actual_delivery(self):
+        self.app.state['batch_size'] = 1
+        delivered_names = []
+        async def capture(owner, path, **kwargs):
+            with zipfile.ZipFile(path) as archive:
+                delivered_names.extend(archive.namelist())
+        self.app.bot.send_file.side_effect = capture
+        await self.app.deliver()
+        self.assertEqual(delivered_names, ['Lessons_001_one.pdf'])
+        self.assertEqual(self.app.ledger.count(self.app.owner), 1)
+        self.assertEqual(self.app.pending_count(), 1)
+        self.assertEqual(len(self.app.state['items']), 2)  # remainder not truncated/discarded
+
+    async def test_next_advances_queue_without_repeating_or_renumbering(self):
+        self.app.state['batch_size'] = 1
+        self.app.state['zip'] = False
+        output = []
+        async def capture(owner, path, **kwargs):
+            output.append(Path(path).name)
+        self.app.bot.send_file.side_effect = capture
+        await self.app.deliver()
+        await self.app.command(self.event('/next'))
+        self.assertEqual(len(self.app.state['items']), 1)
+        self.assertEqual(self.app.plan(), ['Lessons_002_two.pdf'])
+        await self.app.deliver()
+        self.assertEqual(output, ['Lessons_001_one.pdf', 'Lessons_002_two.pdf'])
+        self.assertEqual(self.app.pending_count(), 0)
+
+    async def test_confirmation_shows_selected_and_remaining_counts(self):
+        self.app.state['batch_size'] = 1
+        await self.app.offer_save()
+        call = self.app.bot.send_message.call_args
+        self.assertIn('Ready: 1 files', call.args[1])
+        self.assertIn('1 additional file(s) stay queued', call.args[1])
+        self.assertEqual(call.kwargs['buttons'][0][0].text, 'Download next 1 file(s)')
+
+    async def test_preflight_checks_only_active_batch(self):
+        self.app.state['batch_size'] = 1
+        self.app.state['items'][1]['size'] = self.app.cfg.max_file_bytes + 1
+        self.assertEqual(self.app.preflight(), 3)
+        self.app.state['batch_size'] = None
+        with self.assertRaisesRegex(ValueError, 'MAX_FILE_MB'):
+            self.app.preflight()
+
+    async def test_next_requires_skipdone_on(self):
+        self.app.state['skip_done'] = False
+        await self.app.command(self.event('/next'))
+        self.assertIn('Use /skipdone on', self.app.bot.send_message.call_args.args[1])
+        self.assertNotIn('buttons', self.app.bot.send_message.call_args.kwargs)
+
+    async def test_final_batch_can_have_fewer_than_limit(self):
+        self.app.state['batch_size'] = 20
+        self.app.state['zip'] = False
+        await self.app.deliver()
+        self.assertEqual(self.app.bot.send_file.await_count, 2)
+        self.assertEqual(self.app.pending_count(), 0)
+
+    async def test_changed_batchsize_invalidates_confirmation(self):
+        revision = self.app.state['revision']
+        await self.app.command(self.event('/batchsize 1'))
+        event = SimpleNamespace(sender_id=12345, is_private=True,
+            data=f'run:{revision}'.encode(), answer=AsyncMock())
+        await self.app.callback(event)
+        self.assertIn('Batch changed', self.app.bot.send_message.call_args.args[1])
+        self.assertFalse(self.app.busy())
+
+    async def test_clear_keeps_batchsize_preference(self):
+        self.app.state['batch_size'] = 20
+        await self.app.command(self.event('/clear'))
+        self.assertEqual(self.app.state['batch_size'], 20)
+
+    async def test_next_when_queue_exhausted_does_not_download(self):
+        await self.app.deliver()
+        self.app.bot.send_file.reset_mock()
+        await self.app.command(self.event('/next'))
+        self.assertIn('No pending files', self.app.bot.send_message.call_args.args[1])
+        self.app.bot.send_file.assert_not_awaited()
+
     async def test_csv_preview(self):
         await self.app.preview('full')
         data = self.app.bot.send_file.call_args.args[1]

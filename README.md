@@ -14,7 +14,8 @@ A private Telegram bot controlled from **Telegram Web or the Telegram iPhone app
 - Scan the latest N messages, a date range, or history up to a configurable safety cap.
 - Bulk filename patterns, numbering, text replacement, and individual overrides.
 - Preview before downloading; export a complete CSV plan.
-- `/downloadall`: scan the selected source and download all pending attachments with one confirmation.
+- `/batchsize 20`: set up to 20 files per download job; `/next` advances through the queued files.
+- `/downloadall`: scan the selected source and download the next pending batch with one confirmation.
 - Persistent completion receipts skip source files successfully downloaded and delivered by this service, including after restart.
 - ZIP the entire batch before sending, or send every file as a separate document automatically.
 - Large batches become independent standard ZIP archives, each below the configured output limit. Files are not split across archives.
@@ -172,7 +173,7 @@ After selecting a source, use:
 /downloadall
 ```
 
-Then tap **Download all pending files** once. All pending files in the scanned window are handled automatically. `/downloadall` defaults to the same history safety cap as `/scan all`; **all does not mean unlimited**. It replaces the current batch and clears individual filename overrides, but preserves your bulk pattern and ZIP setting. To review names or make individual changes, use `/preview` and `/rename` before confirming, then `/save` for a fresh confirmation.
+Then tap the download confirmation once. The next batch of pending files in the scanned window is handled automatically, up to your `/batchsize` setting (default `all`). `/downloadall` defaults to the same history safety cap as `/scan all`; **all does not mean unlimited**. It replaces the current batch and clears individual filename overrides, but preserves your bulk pattern and ZIP setting. To review names or make individual changes, use `/preview` and `/rename` before confirming, then `/save` for a fresh confirmation.
 
 For a smaller window:
 
@@ -182,6 +183,36 @@ For a smaller window:
 ```
 
 The last form is an inclusive UTC date range. `/scan` followed by `/save` remains available and also respects the skip setting.
+
+#### Set how many files to download per batch
+
+```text
+/batchsize 20
+/downloadall
+```
+
+The first command saves a **20-file** per-job limit. The second scans the selected source and offers **Download next 20 file(s)** (or fewer if fewer remain). Only those files are downloaded in that job; other scanned files stay in the persistent queue.
+
+When the job completes:
+
+```text
+/next
+```
+
+Confirm once for the next batch. Repeat `/next` until the queue is empty. `/next` uses the existing scanned queue, not a fresh scan, and requires `/skipdone on` to avoid re-downloading completed files. `/save` also respects the batch-size setting.
+
+- `/batchsize` by itself shows the current setting.
+- `/batchsize 10` changes future jobs to at most 10 files. It does not discard queued files or reset their planned names.
+- `/batchsize all` removes the count cap; disk, file-size, batch-size-in-bytes, scan, and Telegram limits still apply.
+- Values must be whole numbers from 1 to the configured `MAX_FILES` (default 5,000).
+- The setting survives restart and `/clear`. An existing correct installation defaults to `all` until changed.
+- Files are taken oldest first **within the scanned queue**. A history scan reads newest messages backward before sorting its collected results, so this is not a guarantee of globally oldest-first access across unscanned history.
+- Remaining filenames are preserved as completed entries are removed; numbering does not restart at 001 on `/next`.
+- `/preview` shows the queue's planned filenames and how many files the next job will take. Confirmation shows the current batch count and how many files stay queued.
+- File/byte/disk preflight checks apply to the active batch. A later oversized file can still stop a later batch; it is not silently skipped.
+- **Do not confuse file count with message count:** `/batchsize 20` means up to 20 files per job. `/downloadall 1000` or `/scan 1000` means inspect the latest 1,000 messages, which may contain fewer file attachments.
+- `/downloadall` starts a new scan and replaces the previous queue; use `/next` to finish the existing queue. If scan caps were reached, use additional date windows afterward to collect the rest of the source history.
+- Batches are owner-triggered, not an unattended loop. Each `/next` needs one confirmation. A batch may produce multiple ZIPs due to the per-output byte cap.
 
 #### Completion tracking
 
@@ -257,7 +288,7 @@ The second command exports a CSV containing every original name, output name, si
 /save
 ```
 
-Tap **Download all pending files**. This is one confirmation for all files, not one selection per file. The service downloads the batch, verifies reported sizes, creates ZIP archive(s), then sends them into your private bot chat. ZIPs use STORE mode (no recompression) because most media is already compressed; packaging is provided, but size reduction is not promised.
+Tap the download confirmation. This is one confirmation for the active file batch, not one selection per file; `/batchsize` determines its maximum file count. The service downloads the batch, verifies reported sizes, creates ZIP archive(s), then sends them into your private bot chat. ZIPs use STORE mode (no recompression) because most media is already compressed; packaging is provided, but size reduction is not promised.
 
 For separate renamed files instead:
 
@@ -286,8 +317,10 @@ All documents are sent automatically. Large output sets can take time due to Tel
 | `/resetname N` | Remove one override |
 | `/replace old text \| new text` | Replace text in current output names |
 | `/zip on` / `/zip off` | Choose ZIP or separate documents |
-| `/save` | Review and confirm pending batch delivery |
-| `/downloadall [N\|all\|START END]` | Scan and offer one confirmation for all pending attachments |
+| `/save` | Review and confirm the next pending batch |
+| `/batchsize [N\|all]` | Set/show maximum files per download job |
+| `/next` | Confirm next batch from the existing queue (skipdone on) |
+| `/downloadall [N\|all\|START END]` | Scan and confirm next batch, respecting batchsize |
 | `/skipdone on` / `/skipdone off` | Enable/disable skipping recorded completed files |
 | `/history` | Count persisted completion receipts |
 | `/status` | Current operation and preferences |
@@ -340,7 +373,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q app tests
 ```
 
-The 68-test suite covers persistent receipt restart/idempotency, skip-on/skip-off behavior, partial-delivery retries, stable retry filenames, download-all confirmation, changed-media detection, bot chat discovery and direct selection, incoming-only bot-file scanning, control-bot exclusion, personal-chat exclusion, main/archive discovery, deduplication, username search, account identification, direct link selection, membership/protection checks, no-auto-join behavior, filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
+The 81-test suite covers persistent per-job file limits, queue preservation, next-batch advancement without repeats/renumbering, active-batch-only preflight, exhausted queues, stale confirmation rejection, persistent receipt restart/idempotency, skip-on/skip-off behavior, partial-delivery retries, stable retry filenames, download-all confirmation, changed-media detection, bot chat discovery and direct selection, incoming-only bot-file scanning, control-bot exclusion, personal-chat exclusion, main/archive discovery, deduplication, username search, account identification, direct link selection, membership/protection checks, no-auto-join behavior, filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
 
 **Verification scope:** automated local tests use mocked Telegram transfers. No live account sign-in, real group scan, real Telegram upload, Docker build, or iPhone UI test is claimed. Test with a small non-sensitive group and a few files before a large batch.
 
