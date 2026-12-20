@@ -16,6 +16,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         config = Config(123, "test-api-hash", "", Path(self.tmp.name), 10*1024**2, 1024**2, 100, 1000, 24)
         self.app = BatchBot(config)
         self.app.owner = 12345
+        self.default_delivery = self.app.state['delivery']
+        self.app.state['delivery'] = 'telegram' 
         self.original_user, self.original_bot = self.app.user, self.app.bot
         self.uploaded_parts = {}
         async def accept_part(request):
@@ -542,6 +544,82 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.app.deliver()
         await self.app.command(self.event('/purgetemp'))
         self.assertEqual(self.app.ledger.count(self.app.owner), 2)
+
+    async def test_wifi_is_default_for_new_or_migrated_state(self):
+        self.assertEqual(self.default_delivery, 'wifi')
+
+    async def test_wifi_browser_stream_bypasses_telegram_media_upload(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        self.app.state['delivery'] = 'wifi'
+        object.__setattr__(self.app.cfg, 'lan_base_url', 'http://192.168.1.2:8765')
+        self.app.lan.ready = True
+        client = TestClient(TestServer(self.app.lan.app))
+        await client.start_server()
+        try:
+            await self.app.create_wifi_link()
+            job = next(iter(self.app.lan.jobs.values()))
+            self.assertEqual(self.app.ledger.count(self.app.owner), 0)
+            self.app.user.get_messages.assert_not_awaited()  # issuing the link fetches no files
+            with patch('pathlib.Path.open', side_effect=AssertionError('No media files on disk')):
+                response = await client.get('/download/' + job.token)
+                payload = await response.read()
+            self.assertEqual(response.status, 200)
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                self.assertEqual(archive.namelist(), ['Lessons_001_one.pdf', 'Lessons_002_two.pdf'])
+                self.assertEqual(archive.read('Lessons_001_one.pdf'), b'abc')
+                self.assertIsNone(archive.testzip())
+            await asyncio.sleep(0)
+            self.assertEqual(self.app.ledger.count(self.app.owner), 2)
+            self.app.bot.assert_not_awaited()  # no SaveFilePart / media upload
+            self.app.bot.send_file.assert_not_awaited()
+            self.assertEqual(list(self.app.work_root.iterdir()), [])
+        finally:
+            await client.close()
+
+    async def test_wifi_mode_uses_lan_zip_cap_not_telegram_upload_cap(self):
+        self.app.state['delivery'] = 'wifi'
+        for item in self.app.state['items']:
+            item['size'] = 700000
+        self.assertEqual(self.app.preflight(), 1400000)
+        self.app.state['delivery'] = 'telegram'
+        with self.assertRaisesRegex(ValueError, 'One ZIP'):
+            self.app.preflight()
+
+    async def test_delivery_wifi_enables_zip(self):
+        self.app.state['zip'] = False
+        await self.app.command(self.event('/delivery wifi'))
+        self.assertEqual(self.app.state['delivery'], 'wifi')
+        self.assertTrue(self.app.state['zip'])
+
+    async def test_wifi_rejects_zip_off(self):
+        self.app.state['delivery'] = 'wifi'
+        await self.app.command(self.event('/zip off'))
+        self.assertTrue(self.app.state['zip'])
+        self.assertIn('Wi-Fi mode delivers one ZIP', self.app.bot.send_message.call_args.args[1])
+
+    async def test_cancel_revokes_pending_wifi_link(self):
+        from app.streaming import Member
+        self.app.lan.ready = True
+        self.app.lan.issue([Member(self.app.items()[0], 'one.pdf')], 'batch.zip', -100123, 0, self.app.owner)
+        await self.app.command(self.event('/cancel'))
+        self.assertEqual(self.app.lan.waiting, 0)
+        self.assertIn('revoked', self.app.bot.send_message.call_args.args[1])
+
+    async def test_setting_change_invalidates_wifi_link(self):
+        from app.streaming import Member
+        self.app.lan.ready = True
+        self.app.lan.issue([Member(self.app.items()[0], 'one.pdf')], 'batch.zip', -100123, 0, self.app.owner)
+        await self.app.command(self.event('/batchsize 1'))
+        self.assertEqual(self.app.lan.waiting, 0)
+
+    async def test_stale_wifi_job_cannot_start(self):
+        from app.streaming import Member
+        self.app.state['delivery'] = 'wifi'
+        self.app.lan.ready = True
+        job = self.app.lan.issue([Member(self.app.items()[0], 'one.pdf')], 'batch.zip', -100123, 999, self.app.owner)
+        with self.assertRaisesRegex(ValueError, 'Batch/settings changed'):
+            await self.app.lan_start(job)
+        self.assertFalse(self.app.busy())
 
     async def test_csv_preview(self):
         await self.app.preview('full')
