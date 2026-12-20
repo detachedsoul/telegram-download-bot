@@ -8,6 +8,23 @@ Default data path:
 
 The laptop fetches the original attachments once, applies filename patterns inside a streaming ZIP, and relays it to your phone. **The ZIP is not uploaded back to Telegram in Wi-Fi mode.** The computer remains necessary as the online relay.
 
+## GitHub publication and commits
+
+See **[GITHUB_SETUP.md](GITHUB_SETUP.md)** to clone the supplied Git bundle and push
+`main` and release tags to your own empty repository. **Upload/clone the Git history,
+not just the source snapshot, if you want the commits to appear on GitHub.**
+
+The release commits v1.0–v1.8 were reconstructed from saved snapshots now; they are
+not original historical commits and were not backdated. See
+[RELEASE_HISTORY.md](RELEASE_HISTORY.md). No software license was selected on your
+behalf; choose one before granting open-source reuse rights.
+
+GitHub hosts this **source code**, not your running personal-account bot. Keep the
+service and private login data on your Windows host for local Wi-Fi downloads.
+Read [SECURITY.md](SECURITY.md) before publishing and
+[CONTRIBUTING.md](CONTRIBUTING.md) before making changes. `.env`, sessions, runtime
+links/checkpoints, downloaded media, and databases must never be committed.
+
 ## Read this first
 
 - For an existing installation, follow **UPGRADE.md**. Replace the entire `app` folder. If upgrading from before v1.6, also install the updated requirements (including `aiohttp`). Set `LAN_LINK_MINUTES=0` in your existing `.env` for no automatic link expiry.
@@ -374,10 +391,11 @@ Ownership is not required. The **personal account** reads received actual attach
 
 ```bash
 python -W error::ResourceWarning -m unittest discover -s tests -v
-python -m compileall -q app tests
+python -m compileall -q app tests scripts
+python scripts/check_no_secrets.py --history
 ```
 
-176 local tests passed at packaging, including an intentionally interrupted loopback HTTP ZIP download resumed via Range into a valid archive, checkpoint/restart recovery, range boundaries, stable validators, source identity checks, and loopback HTTP ZIP downloads, persistent/reusable/revoked links and restart recovery, prefix/quoted-space edits, file selection, expiry-at-start-only checks, peer checks, no Telegram media upload in Wi-Fi mode, no application media-file writes, receipt/queue behavior, naming, ZIP integrity, and bounded-memory upload tests. Telegram account traffic is mocked. Synthetic 64 MiB resumable generator and optional uploader tests each check under 8 MiB traced Python allocations; this is not whole-process RSS/live-network benchmarking.
+182 local tests passed in the GitHub-ready checkout (176 runtime tests plus six repository-safety tests), including an intentionally interrupted loopback HTTP ZIP download resumed via Range into a valid archive, checkpoint/restart recovery, range boundaries, stable validators, source identity checks, and loopback HTTP ZIP downloads, persistent/reusable/revoked links and restart recovery, prefix/quoted-space edits, file selection, expiry-at-start-only checks, peer checks, no Telegram media upload in Wi-Fi mode, no application media-file writes, receipt/queue behavior, naming, ZIP integrity, and bounded-memory upload tests. Telegram account traffic is mocked. Synthetic 64 MiB resumable generator and optional uploader tests each check under 8 MiB traced Python allocations; this is not whole-process RSS/live-network benchmarking.
 
 **Not verified here:** actual Windows firewall/router/iPhone Chrome resume UI or background behavior, real Telegram transfers, Docker build/LAN publication, or permanent device saving. Try one small non-sensitive file first.
 
