@@ -16,7 +16,8 @@ from urllib.parse import urlparse
 
 from telethon import Button, TelegramClient, events, errors, functions, types, utils
 from .config import Config
-from .core import DEFAULT_PATTERN, Item, build_plan, message_item, safe_name, validate_pattern
+from .core import DEFAULT_PATTERN, Item, build_plan, message_item, safe_name, validate_pattern, telegram_media_key
+from .ledger import DeliveryLedger
 
 log = logging.getLogger("batchbot")
 HELP = """Your private Telegram batch desk
@@ -35,6 +36,9 @@ Individual changes (number comes from /preview):
 /resetname 3
 /replace old text | new text — replace text in every planned name
 
+/downloadall — scan source history and confirm all pending downloads
+/skipdone on|off — skip files delivered by this service (default on)
+/history — count recorded completed files
 /account — check the signed-in personal account
 /source @username — select a group, channel, or bot directly
 /status · /cancel · /clear · /help
@@ -58,9 +62,10 @@ class BatchBot:
                                    flood_sleep_threshold=60)
         self.bot = TelegramClient(str(config.data / "bot"), config.api_id, config.api_hash,
                                   flood_sleep_threshold=60)
+        self.ledger = DeliveryLedger(config.data / "delivered.sqlite3")
         self.state_path = config.data / "state.json"
         self.state = {"source": None, "items": [], "pattern": DEFAULT_PATTERN,
-                      "overrides": {}, "zip": True, "revision": 0}
+                      "overrides": {}, "zip": True, "skip_done": True, "revision": 0}
         if self.state_path.exists():
             self.state.update(json.loads(self.state_path.read_text(encoding="utf-8")))
         self.sources = []
@@ -83,6 +88,25 @@ class BatchBot:
 
     def items(self):
         return [Item(**item) for item in self.state["items"]]
+
+    def was_delivered(self, item):
+        source = self.state["source"]
+        return bool(source and self.ledger.contains(self.owner, source["id"], item))
+
+    def remove_completed(self):
+        if not self.state["skip_done"]:
+            return 0
+        items = self.items()
+        pending = [item for item in items if not self.was_delivered(item)]
+        skipped = len(items) - len(pending)
+        if skipped:
+            # Freeze the existing planned filenames before removing completed
+            # items. An interrupted batch retry must not renumber remaining files.
+            old_plan = {str(item.message_id): name for item, name in zip(items, self.plan())}
+            self.state["items"] = [item.to_dict() for item in pending]
+            self.state["overrides"] = {str(item.message_id): old_plan[str(item.message_id)] for item in pending}
+            self.persist()
+        return skipped
 
     def plan(self):
         return build_plan(self.items(), self.state["pattern"],
@@ -263,6 +287,7 @@ class BatchBot:
             raise ValueError("Use /scan 1000, /scan all, or /scan YYYY-MM-DD YYYY-MM-DD.")
         await self.progress("Scanning history. Every downloadable media/file message in the range is included; no individual selection is needed.", True)
         found, seen, reached_start, file_cap = [], 0, False, False
+        skipped = 0
         is_bot_source = isinstance(entity, types.User) and bool(entity.bot)
         async for message in self.user.iter_messages(entity, limit=limit, offset_date=end):
             seen += 1
@@ -271,6 +296,9 @@ class BatchBot:
                 break
             # In bot chats collect received files, not the user's own uploads.
             item = None if is_bot_source and getattr(message, "out", False) else message_item(message)
+            if item and self.state["skip_done"] and self.was_delivered(item):
+                skipped += 1
+                item = None
             if item:
                 # Do not silently omit a candidate once the file cap is reached.
                 if len(found) >= self.cfg.max_files:
@@ -289,7 +317,7 @@ class BatchBot:
             warning = f"\nFILE LIMIT REACHED ({self.cfg.max_files:,}). This batch is incomplete; use a narrower date range."
         elif seen >= limit and not reached_start:
             warning = f"\nStopped at the {limit:,}-message scan limit. Older messages may exist; use a date range to scan a different window."
-        await self.say(f"Collected {len(found):,} files · {human(total)} reported size.\nOrder: oldest first. Pattern: {self.state['pattern']}{warning}\nUse /preview, /pattern, /zip on, then /save.")
+        await self.say(f"Collected {len(found):,} pending files · {human(total)} reported size.\nSkipped {skipped:,} previously completed by this service (skipdone {'on' if self.state['skip_done'] else 'off'}).\nOrder: oldest first. Pattern: {self.state['pattern']}{warning}\nUse /preview, /pattern, /zip on, then /save.")
 
     async def preview(self, argument):
         items = self.items()
@@ -319,6 +347,20 @@ class BatchBot:
             lines.append(f"\n{idx+1}. {items[idx].original[:80]}\n→ {names[idx][:110]}")
         lines.append("\n/preview full exports all names. /rename NUMBER newname.ext changes one item.")
         await self.say("\n".join(lines))
+
+    async def download_all(self, argument):
+        await self.scan(argument or "all")
+        await self.offer_save()
+
+    async def offer_save(self):
+        self.cleanup_expired()
+        skipped = self.remove_completed()
+        if not self.state["items"]:
+            return await self.say("No pending files in this scan/batch. Completed files were skipped if /skipdone is on. Use /history to see receipts, or scan a different window.")
+        total = self.preflight()
+        note = f"\nSkipped {skipped} previously completed item(s)." if skipped else ""
+        await self.say(f"Ready: {len(self.state['items'])} pending files · {human(total)}{note}\nSource: {self.state['source']['title']}\nOutput: {'ZIP archive(s)' if self.state['zip'] else 'separate documents'}\nOne confirmation downloads every pending attachment automatically—no clicking each file. This uses server disk and bandwidth. Only download content you have permission to save.",
+                       buttons=[[Button.inline("Download all pending files", f"run:{self.state['revision']}".encode())], [Button.inline("Not now", b"dismiss")]])
 
     def preflight(self):
         items = self.items()
@@ -377,9 +419,15 @@ class BatchBot:
 
     async def deliver(self):
         self.cleanup_expired()
+        self.remove_completed()
+        if not self.state["items"]:
+            await self.say("All items in this batch are already completed. Nothing to download.")
+            return
         self.preflight()
         entity = await self.source_entity()
         items, names = self.items(), self.plan()
+        source_id = self.state["source"]["id"]
+        item_by_name = dict(zip(names, items))
         import tempfile
         folder = Path(tempfile.mkdtemp(prefix="batch-", dir=self.work_root))
         folder.chmod(0o700)
@@ -394,6 +442,8 @@ class BatchBot:
                 message = await self.user.get_messages(entity, ids=item.message_id)
                 if not message or not message.file:
                     raise ValueError(f"Source item {n} is no longer available. Batch stopped rather than silently omitting it. Re-scan to refresh.")
+                if item.media_key and telegram_media_key(message) != item.media_key:
+                    raise ValueError(f"Source item {n} changed after scanning. Re-scan before downloading.")
                 if getattr(message, "noforwards", False):
                     raise ValueError("Protected-content message encountered. Export stopped.")
                 async def on_download(current, total):
@@ -423,11 +473,18 @@ class BatchBot:
                                          caption=f"{n}/{len(outputs)} · {path.name}", parse_mode=None,
                                          progress_callback=on_upload)
                 sent += 1
+                # Receipt only after Telegram confirms sending this output.
+                if self.state["zip"]:
+                    with zipfile.ZipFile(path) as archive:
+                        delivered_items = [item_by_name[name] for name in archive.namelist()]
+                else:
+                    delivered_items = [item_by_name[path.name]]
+                self.ledger.mark_delivered(self.owner, source_id, delivered_items)
             completed = True
-            await self.say(f"Done: {len(items)} files delivered as {len(outputs)} {'ZIP archive(s)' if self.state['zip'] else 'document(s)'}.\nDownload them here from Telegram Web or your iPhone. Source messages are unchanged. The batch plan is kept for reuse; /clear removes it.")
+            await self.say(f"Done: {len(items)} files delivered as {len(outputs)} {'ZIP archive(s)' if self.state['zip'] else 'document(s)'}.\nDownload them here from Telegram Web or your iPhone. Source messages are unchanged. Completion receipts were saved. Future runs skip these source items with /skipdone on. /clear removes the plan, not receipts.")
         except BaseException:
             if sent:
-                await self.say(f"Delivery stopped after {sent} outputs. Already sent outputs remain in this chat; retrying /save sends the entire batch again.")
+                await self.say(f"Delivery stopped after {sent} outputs. Outputs confirmed in the completion ledger will be skipped on retry with /skipdone on. An interrupted send/receipt can still produce a duplicate; check the chat before retrying.")
             raise
         finally:
             if completed:
@@ -456,7 +513,12 @@ class BatchBot:
                 return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly group/channel history and bot chat files available to this account can be used. Phone number is not displayed.")
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
-                return await self.say(f"{self.phase}\nSource: {source}\nBatch: {len(self.state['items'])} files\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+                return await self.say(f"{self.phase}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nBatch: {len(self.state['items'])} files\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+            if cmd == "/history":
+                source = self.state["source"]
+                total = self.ledger.count(self.owner)
+                here = self.ledger.count(self.owner, source["id"]) if source else 0
+                return await self.say(f"Completion receipts: {total} total, {here} in the selected source.\nA receipt means this service downloaded and sent the file successfully. Manual device downloads and runs before v1.3 are not known. Receipts identify source messages/media, not duplicate file bytes across chats.")
             if cmd == "/cancel":
                 if self.busy():
                     self.task.cancel()
@@ -472,6 +534,14 @@ class BatchBot:
                 self.launch(self.direct_source(args))
             elif cmd == "/scan":
                 self.launch(self.scan(args))
+            elif cmd == "/downloadall":
+                self.launch(self.download_all(args))
+            elif cmd == "/skipdone":
+                if args.lower() not in ("on", "off"):
+                    raise ValueError("Use /skipdone on or /skipdone off. Off deliberately allows re-downloading completed items.")
+                self.state["skip_done"] = args.lower() == "on"
+                self.persist()
+                await self.say(f"Skip completed files is {args.lower()}. Use a fresh /scan or /downloadall to rebuild the batch. This tracks only downloads and deliveries completed by this service since v1.3.")
             elif cmd == "/pattern":
                 validate_pattern(args)
                 self.state["pattern"] = args
@@ -512,17 +582,14 @@ class BatchBot:
                 self.persist()
                 await self.say(f"ZIP output is {args.lower()}. " + ("Large batches are partitioned into separate standard ZIP files when necessary." if self.state["zip"] else "Files will be sent individually, all automatically."))
             elif cmd == "/save":
-                self.cleanup_expired()
-                total = self.preflight()
-                await self.say(f"Ready: {len(self.state['items'])} files · {human(total)}\nSource: {self.state['source']['title']}\nOutput: {'ZIP archive(s)' if self.state['zip'] else 'separate documents'}\nEvery file in the batch will be downloaded and sent to this private chat. This uses server disk and bandwidth. Only download content you have permission to save.",
-                               buttons=[[Button.inline("Download and send entire batch", f"run:{self.state['revision']}".encode())], [Button.inline("Not now", b"dismiss")]])
+                await self.offer_save()
             elif cmd == "/clear":
                 self.state["items"], self.state["overrides"] = [], {}
                 self.persist()
                 for path in self.work_root.iterdir():
                     if path.is_dir():
                         shutil.rmtree(path)
-                await self.say("Batch plan and local working files cleared. Source, pattern, and ZIP preference kept. Files already sent to Telegram are not deleted.")
+                await self.say("Batch plan and local working files cleared. Completion receipts, source, pattern, and preferences kept. Files already sent to Telegram are not deleted.")
             else:
                 await self.say("Unknown command. Use /help.")
         except ValueError as exc:
@@ -604,6 +671,7 @@ class BatchBot:
                 await asyncio.gather(self.task, return_exceptions=True)
             await self.user.disconnect()
             await self.bot.disconnect()
+            self.ledger.close()
 
 
 def main():

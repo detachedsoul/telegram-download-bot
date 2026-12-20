@@ -14,6 +14,8 @@ A private Telegram bot controlled from **Telegram Web or the Telegram iPhone app
 - Scan the latest N messages, a date range, or history up to a configurable safety cap.
 - Bulk filename patterns, numbering, text replacement, and individual overrides.
 - Preview before downloading; export a complete CSV plan.
+- `/downloadall`: scan the selected source and download all pending attachments with one confirmation.
+- Persistent completion receipts skip source files successfully downloaded and delivered by this service, including after restart.
 - ZIP the entire batch before sending, or send every file as a separate document automatically.
 - Large batches become independent standard ZIP archives, each below the configured output limit. Files are not split across archives.
 - Owner-only control: only the signed-in account can use the bot in a private chat.
@@ -158,6 +160,41 @@ This reads **received file attachments already present in your personal account'
 - Only history visible to the signed-in personal account is available; deleted/expired files and protected content are not bypassed.
 - The tool's own control bot is excluded as a source to prevent recursively collecting outputs. Ordinary private chats with people are also excluded.
 
+### Download all pending attachments automatically
+
+The download box/arrow beside a file attachment is Telegram's own interface. This service fetches the underlying attachment through the API; it does not need to press that box or control a browser.
+
+After selecting a source, use:
+
+```text
+/skipdone on
+/zip on
+/downloadall
+```
+
+Then tap **Download all pending files** once. All pending files in the scanned window are handled automatically. `/downloadall` defaults to the same history safety cap as `/scan all`; **all does not mean unlimited**. It replaces the current batch and clears individual filename overrides, but preserves your bulk pattern and ZIP setting. To review names or make individual changes, use `/preview` and `/rename` before confirming, then `/save` for a fresh confirmation.
+
+For a smaller window:
+
+```text
+/downloadall 1000
+/downloadall 2026-12-01 2026-12-11
+```
+
+The last form is an inclusive UTC date range. `/scan` followed by `/save` remains available and also respects the skip setting.
+
+#### Completion tracking
+
+- `/skipdone on` is the default. `/history` reports completion receipt counts.
+- A source item is recorded only **after its output has been sent successfully to your control bot chat**. For ZIP output, a successful send records every file inside that ZIP.
+- Pending/failed outputs are not falsely marked complete. Retrying `/save` skips recorded completions while keeping the remaining planned filenames. Unfinished downloads restart from scratch; byte-level resume is not implemented.
+- Records persist in `data/delivered.sqlite3`. Keep that file/data volume when updating. `/clear` deletes the plan and temporary files, **not completion receipts**.
+- This tracks source message/media identities for each account and source, not device downloads or content checksums. It cannot know which files you manually downloaded before using it, including runs before v1.3. Reposts in a different source message/chat may still be downloaded.
+- A changed media identity on the same message is treated as new. If a file changes after the scan but before downloading, the service stops and asks for a fresh scan.
+- To intentionally re-download, use `/skipdone off`, then re-scan or run `/downloadall`. Turn `/skipdone on` back on afterward.
+- A crash/network interruption after Telegram accepts an upload but before a receipt is committed can still cause a duplicate on retry. This is not an exactly-once delivery guarantee.
+- Downloading happens on the service's computer/server. It sends the finished documents/ZIPs to Telegram; it cannot silently save to your phone or browser's filesystem.
+
 ### Bulk rename
 
 ```text
@@ -220,7 +257,7 @@ The second command exports a CSV containing every original name, output name, si
 /save
 ```
 
-Tap **Download and send entire batch**. This is one confirmation for all files, not one selection per file. The service downloads the batch, verifies reported sizes, creates ZIP archive(s), then sends them into your private bot chat. ZIPs use STORE mode (no recompression) because most media is already compressed; packaging is provided, but size reduction is not promised.
+Tap **Download all pending files**. This is one confirmation for all files, not one selection per file. The service downloads the batch, verifies reported sizes, creates ZIP archive(s), then sends them into your private bot chat. ZIPs use STORE mode (no recompression) because most media is already compressed; packaging is provided, but size reduction is not promised.
 
 For separate renamed files instead:
 
@@ -239,7 +276,7 @@ All documents are sent automatically. Large output sets can take time due to Tel
 
 | Command | Purpose |
 |---|---|
-| `/sources [search text]` | List main + archived groups; search title or username |
+| `/sources [search text]` | List main + archived groups/channels/bots; search title or username |
 | `/source LINK_OR_USERNAME` | Select a group, channel, or bot by username/link |
 | `/account` | Identify the signed-in personal account |
 | `/scan [N\|all\|START END]` | Collect all files in a history window |
@@ -249,7 +286,10 @@ All documents are sent automatically. Large output sets can take time due to Tel
 | `/resetname N` | Remove one override |
 | `/replace old text \| new text` | Replace text in current output names |
 | `/zip on` / `/zip off` | Choose ZIP or separate documents |
-| `/save` | Review and confirm entire batch delivery |
+| `/save` | Review and confirm pending batch delivery |
+| `/downloadall [N\|all\|START END]` | Scan and offer one confirmation for all pending attachments |
+| `/skipdone on` / `/skipdone off` | Enable/disable skipping recorded completed files |
+| `/history` | Count persisted completion receipts |
 | `/status` | Current operation and preferences |
 | `/cancel` | Stop current work; keep the batch plan |
 | `/clear` | Clear batch plan and local working files |
@@ -263,7 +303,7 @@ All documents are sent automatically. Large output sets can take time due to Tel
 - Telegram may request flood-wait pauses. Short waits are handled by Telethon; longer waits are reported. Do not repeatedly retry or create parallel workers to evade limits.
 - Protected-content groups/channels are labeled but cannot be selected for export; the bot does not bypass content protections, memberships, or deleted/unavailable messages. Only save content you are authorized to save.
 - Source access is rechecked before downloads. If an item becomes unavailable or fails its size check, delivery stops rather than silently omitting it. This is not a continuous mirror or a backup guarantee.
-- The bot does not track which Telegram files you downloaded on another device. Repeating `/save` downloads and sends the full current batch again. Automatic resume/deduplication between runs is not implemented.
+- The bot does not track files downloaded manually on another device. Since v1.3, it records its own completed deliveries and skips those source items when `/skipdone on`. Byte-level resume and cross-message/content-checksum deduplication are not implemented.
 - One active operation and one source per batch; bot commands/buttons are not automated. No scheduler, permanent auto-watch, link downloader, or public multi-user access is included.
 - Settings and the filename plan persist in `data/state.json`. **The account session in `data/account.session` gives access to your account.** The bot session, `.env`, and whole data directory must remain private. Never commit or upload them. Encryption at rest is the host's responsibility.
 - Successful working files are deleted immediately. Failed/cancelled working files are retained for inspection and removed by hourly housekeeping after `KEEP_HOURS` (default 24), or at startup/before the next save. While running, removal can be up to one housekeeping interval later; while stopped, cleanup waits until restart. `/clear` removes local batch files immediately when idle. Failed jobs are not resumed automatically.
@@ -288,7 +328,7 @@ The latest messages may be text-only. Expand the history window or choose a date
 Use a smaller date range. If a file fits the file cap but ZIP headers push it over, try `/zip off`. Only increase limits after confirming Telegram supports the transfer and your server has enough storage.
 
 **A transfer was interrupted.**  
-Use `/status`, then `/save` to restart. Downloads restart from scratch. If some outputs were already sent before failure, they remain in the chat and a retry may duplicate them. Use `/clear` to remove incomplete local downloads, then re-scan if needed.
+Use `/status`, then `/save` to restart. Downloads restart from scratch. Already recorded completed outputs are skipped on retry with `/skipdone on`. If sending succeeded but the receipt could not be committed, a duplicate remains possible. Use `/clear` to remove incomplete local downloads, then re-scan if needed.
 
 **I changed my bot/account credentials.**  
 Stop the service first. Existing session files remain authorized until revoked; log out/revoke the old sessions and remove the relevant local session files before signing in with different credentials.
@@ -300,7 +340,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q app tests
 ```
 
-The 50-test suite covers bot chat discovery and direct selection, incoming-only bot-file scanning, control-bot exclusion, personal-chat exclusion, main/archive discovery, deduplication, username search, account identification, direct link selection, membership/protection checks, no-auto-join behavior, filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
+The 68-test suite covers persistent receipt restart/idempotency, skip-on/skip-off behavior, partial-delivery retries, stable retry filenames, download-all confirmation, changed-media detection, bot chat discovery and direct selection, incoming-only bot-file scanning, control-bot exclusion, personal-chat exclusion, main/archive discovery, deduplication, username search, account identification, direct link selection, membership/protection checks, no-auto-join behavior, filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
 
 **Verification scope:** automated local tests use mocked Telegram transfers. No live account sign-in, real group scan, real Telegram upload, Docker build, or iPhone UI test is claimed. Test with a small non-sensitive group and a few files before a large batch.
 
@@ -309,6 +349,7 @@ The 50-test suite covers bot chat discovery and direct selection, incoming-only 
 ```text
 app/bot.py       Telegram commands, group scanning, downloads, ZIPs, delivery
 app/core.py      Filename validation and batch planning
+app/ledger.py    Durable SQLite completion receipts
 app/config.py    Environment configuration and limits
 app/login.py     Trusted-terminal account authentication
 .env.example     Configuration template (no secrets)

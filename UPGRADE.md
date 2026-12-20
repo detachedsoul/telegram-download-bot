@@ -1,46 +1,53 @@
-# Update an existing Windows installation to v1.2 — bot-chat sources
+# v1.3 — automatic batch downloads + skip completed files
 
-The earlier source list filtered out private chats with other bots. This update adds them as sources, without requiring ownership of the source bot.
+The Telegram attachment download box/arrow does not need to be clicked. This service downloads the underlying attachments directly through your account, automatically for the batch you confirm.
 
-## Install the update without losing your login
+## Update Windows without losing your login
 
-1. Stop the existing bot terminal with **Ctrl+C**.
-2. Extract this ZIP into a **separate folder**.
-3. Copy its **`app` folder** into your existing `telegram-batch-bot` project folder and choose **Replace files**.
-4. Keep your existing **`.env`**, **`data`**, and **`.venv`** unchanged. Do not delete the account session or log in again just to update.
-5. Restart in your existing project folder:
+1. Stop the running service with **Ctrl+C**.
+2. Extract this ZIP to a **separate folder**.
+3. Copy its entire **`app` folder** into your existing project folder, replacing files. Copy the whole folder because this version adds **`app/ledger.py`** and changes `core.py` as well as `bot.py`.
+4. Keep **`.env`**, **`data`**, and **`.venv`** unchanged. No new login or dependency installation is required if v1.2 was already working.
+5. Restart from your existing project folder:
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.bot
 ```
 
-## Select the other bot
+## Download all pending files
 
-In your private chat with your control bot:
+In your private chat with the control bot:
 
 ```text
-/account
 /source @OtherBotUsername
-/scan 1000
-/preview
+/skipdone on
 /zip on
-/save
+/downloadall
 ```
 
-Replace `@OtherBotUsername` with the username of the bot that has delivered your files. Alternatively, use `/sources` and search or tap its `[Bot]` entry.
+Tap **Download all pending files** once. It will collect and download all pending attachments in the history window, apply your current naming pattern, package ZIPs, and send them back. No selecting or clicking each source file is needed.
 
-`/scan 1000` inspects the latest 1,000 **messages** in that chat and collects all received file attachments in the window. `/scan all` and date ranges also work, subject to safety caps described in README.
+- `/downloadall` scans history up to the configured safety cap. It reports limits if reached; it does not promise unlimited history or bypass MAX_BATCH_MB/MAX_FILE_MB.
+- `/downloadall 1000` uses the latest 1,000 messages.
+- `/downloadall START-DATE END-DATE` uses an inclusive UTC date range.
+- `/downloadall` replaces the current batch and clears individual overrides. It preserves the bulk pattern and ZIP setting. Use `/preview`, make any individual changes, then `/save` if you need another confirmation.
 
-## Scope
+## What "skip completed" means
 
-- The personal account session reads the other bot's chat history; ownership of the other bot is not required.
-- Files must already have been delivered into that account's chat with the other bot.
-- Outgoing files you uploaded to that bot are excluded.
-- Text-only listings, links, and buttons are not files. Obtain the attachments through the other bot's normal interface first.
-- This tool does not send commands to the other bot, press its buttons, trigger deep links, or bypass access/content protections.
-- The control bot itself is excluded to avoid recursive collection of its outputs; normal private chats with people remain excluded.
-- Existing main/archive discovery and direct group/channel selection are preserved.
+Starting in v1.3, `data/delivered.sqlite3` records source items after the service downloads them and successfully sends their document/ZIP to your control bot chat. Later scans and saves skip recorded completions with `/skipdone on` (the default), including after restarting. `/history` shows counts.
+
+- It cannot detect files you manually downloaded on your phone/browser, or deliveries made by earlier versions without this ledger.
+- A failed/pending output is not marked complete. Partial successful outputs are recorded individually (or per ZIP's contents), so retrying skips those and keeps remaining planned names.
+- Unfinished downloads are retried from scratch, not byte-resumed.
+- This identifies source message/media pairs, not identical file bytes across different messages or chats.
+- A crash or network interruption between a successful send and writing its receipt can still cause a duplicate on retry.
+- `/clear` preserves receipts. Keep the data directory/volume during future updates.
+- For intentional re-downloads: `/skipdone off`, then scan again. Turn it back on afterward.
+
+Downloads run on the service's computer/server. The result is sent to Telegram. You must still save the final ZIP/documents to your device through Telegram's normal download/share controls; the service cannot silently write into iPhone Files or browser Downloads.
+
+Source bot ownership is not required. Files must already be real attachments in your account's chat history. The tool does not click the other bot's inline buttons, send it commands, follow external download links, or bypass protected content.
 
 ## Verification
 
-50 local automated tests passed, including bot discovery, direct bot selection, incoming-only scans, and exclusions for the control bot and ordinary personal chats. Telegram responses are mocked in the tests; live transfer behavior still needs to be verified with your account.
+68 local automated tests passed, including durable receipt persistence, skip/re-download options, partial retries, download-all confirmation, bot chat scanning, ZIP creation, and owner-only access. Tests mock Telegram traffic; live account transfers have not been verified here.

@@ -17,6 +17,7 @@ class Item:
     original: str
     size: int
     date: str
+    media_key: str = ""
     def to_dict(self):
         return asdict(self)
 
@@ -76,6 +77,15 @@ def build_plan(items: list[Item], pattern: str, chat: str, overrides: dict[str, 
     return result
 
 
+def telegram_media_key(message) -> str:
+    for kind in ("document", "photo"):
+        media = getattr(message, kind, None)
+        identifier = getattr(media, "id", None)
+        if isinstance(identifier, int):
+            return f"{kind}:{identifier}"
+    return ""
+
+
 def message_item(message) -> Item | None:
     file = message.file
     if file is None:
@@ -83,4 +93,4 @@ def message_item(message) -> Item | None:
     ext = file.ext or ".bin"
     original = file.name or f"media_{message.id}{ext}"
     date = message.date or datetime.now(timezone.utc)
-    return Item(message.id, original, int(file.size or 0), date.isoformat())
+    return Item(message.id, original, int(file.size or 0), date.isoformat(), telegram_media_key(message))

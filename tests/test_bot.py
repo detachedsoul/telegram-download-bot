@@ -28,6 +28,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.app.user.download_media = download
 
     async def asyncTearDown(self):
+        self.app.ledger.close()
         self.original_user.session.close()
         self.original_bot.session.close()
         self.tmp.cleanup()
@@ -312,6 +313,87 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.app.user.get_entity.return_value = types.User(id=200, bot=False, first_name='Person')
         with self.assertRaisesRegex(ValueError, 'Ordinary personal chats'):
             await self.app.direct_source('@someone')
+
+    async def test_successful_delivery_records_all_files(self):
+        await self.app.deliver()
+        self.assertEqual(self.app.ledger.count(self.app.owner), 2)
+        self.assertTrue(all(self.app.was_delivered(item) for item in self.app.items()))
+
+    async def test_repeat_save_skips_completed_without_downloading(self):
+        await self.app.deliver()
+        self.app.user.get_messages.reset_mock()
+        self.app.bot.send_file.reset_mock()
+        await self.app.deliver()
+        self.app.user.get_messages.assert_not_awaited()
+        self.app.bot.send_file.assert_not_awaited()
+
+    async def test_download_failure_is_not_recorded_complete(self):
+        self.app.state['items'][0]['size'] = 100
+        with self.assertRaisesRegex(ValueError, 'Size check failed'):
+            await self.app.deliver()
+        self.assertEqual(self.app.ledger.count(self.app.owner), 0)
+
+    async def test_partial_delivery_retry_skips_only_sent_file_and_keeps_name(self):
+        self.app.state['zip'] = False
+        self.app.bot.send_file.side_effect = [None, RuntimeError('test failure')]
+        with self.assertRaises(RuntimeError):
+            await self.app.deliver()
+        self.assertEqual(self.app.ledger.count(self.app.owner), 1)
+        self.app.bot.send_file.reset_mock(side_effect=True)
+        await self.app.deliver()
+        self.assertEqual(self.app.bot.send_file.await_count, 1)
+        self.assertEqual(Path(self.app.bot.send_file.call_args.args[1]).name, 'Lessons_002_two.pdf')
+        self.assertEqual(self.app.ledger.count(self.app.owner), 2)
+
+    async def test_skipdone_off_allows_intentional_redownload(self):
+        await self.app.deliver()
+        await self.app.command(self.event('/skipdone off'))
+        self.app.bot.send_file.reset_mock()
+        await self.app.deliver()
+        self.app.bot.send_file.assert_awaited_once()
+        self.assertEqual(self.app.ledger.count(self.app.owner), 2)
+
+    async def test_clear_preserves_completion_receipts(self):
+        await self.app.deliver()
+        await self.app.command(self.event('/clear'))
+        self.assertEqual(self.app.ledger.count(self.app.owner), 2)
+
+    async def test_scan_filters_completed_before_file_cap(self):
+        from datetime import datetime, timezone
+        from app.core import message_item
+        date = datetime(2026, 12, 11, tzinfo=timezone.utc)
+        def message(n):
+            return SimpleNamespace(id=n, date=date, document=SimpleNamespace(id=100+n),
+                                   file=SimpleNamespace(name=f'{n}.pdf', size=3, ext='.pdf'))
+        self.app.ledger.mark_delivered(self.app.owner, self.app.state['source']['id'], [message_item(message(3))])
+        object.__setattr__(self.app.cfg, 'max_files', 2)
+        async def history(entity, **kwargs):
+            for n in (3, 2, 1):
+                yield message(n)
+        self.app.user.iter_messages = history
+        await self.app.scan('all')
+        self.assertEqual([i['message_id'] for i in self.app.state['items']], [1, 2])
+        self.assertIn('Skipped 1', self.app.bot.send_message.call_args.args[1])
+
+    async def test_downloadall_scans_and_offers_one_confirmation(self):
+        self.app.scan = AsyncMock()
+        await self.app.download_all('')
+        self.app.scan.assert_awaited_once_with('all')
+        kwargs = self.app.bot.send_message.call_args.kwargs
+        self.assertEqual(kwargs['buttons'][0][0].text, 'Download all pending files')
+        self.app.bot.send_file.assert_not_awaited()  # explicit confirmation still required
+
+    async def test_changed_media_requires_rescan(self):
+        self.app.state['items'][0]['media_key'] = 'document:123'
+        self.app.user.get_messages.return_value = SimpleNamespace(file=True, document=SimpleNamespace(id=456), noforwards=False)
+        with self.assertRaisesRegex(ValueError, 'changed after scanning'):
+            await self.app.deliver()
+        self.assertEqual(self.app.ledger.count(self.app.owner), 0)
+
+    async def test_history_reports_current_source_counts(self):
+        await self.app.deliver()
+        await self.app.command(self.event('/history'))
+        self.assertIn('2 total, 2 in the selected source', self.app.bot.send_message.call_args.args[1])
 
     async def test_csv_preview(self):
         await self.app.preview('full')
