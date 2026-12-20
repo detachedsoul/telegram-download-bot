@@ -6,13 +6,15 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
-from telethon import Button, TelegramClient, events, errors
+from telethon import Button, TelegramClient, events, errors, functions, types, utils
 from .config import Config
 from .core import DEFAULT_PATTERN, Item, build_plan, message_item, safe_name, validate_pattern
 
@@ -33,6 +35,8 @@ Individual changes (number comes from /preview):
 /resetname 3
 /replace old text | new text — replace text in every planned name
 
+/account — check the signed-in personal account
+/source GROUP_LINK — select a group directly
 /status · /cancel · /clear · /help
 
 Fields: {n:03d}, {stem}, {ext}, {date}, {chat}, {id}.
@@ -127,19 +131,86 @@ class BatchBot:
                 pass
 
     async def load_sources(self, query):
-        self.phase = "Loading accessible groups and channels"
-        self.sources = []
-        async for dialog in self.user.iter_dialogs():
-            if (dialog.is_group or dialog.is_channel) and query.casefold() in (dialog.name or "").casefold():
-                if not getattr(dialog.entity, "noforwards", False):
-                    self.sources.append({"id": dialog.id, "title": dialog.name or str(dialog.id)})
+        self.phase = "Loading main and archived groups/channels"
+        found = {}
+        # Query both Telegram folders explicitly; custom folders are filtered
+        # views of these chats. Deduplicate pinned/migrated/overlapping entries.
+        for folder in (0, 1):
+            async for dialog in self.user.iter_dialogs(limit=None, folder=folder, ignore_migrated=True):
+                if not (dialog.is_group or dialog.is_channel):
+                    continue
+                title = dialog.name or str(dialog.id)
+                username = getattr(dialog.entity, "username", "") or ""
+                search = query.strip().lstrip("@").casefold()
+                if search not in title.casefold() and search not in username.casefold():
+                    continue
+                found[dialog.id] = {"id": dialog.id, "title": title,
+                                    "protected": bool(getattr(dialog.entity, "noforwards", False))}
+        self.sources = sorted(found.values(), key=lambda source: source["title"].casefold())
         await self.source_page(0)
+
+    async def select_source(self, source):
+        if source.get("protected"):
+            raise ValueError("This group is listed for visibility, but Telegram marks it as content-protected. Export is not supported.")
+        self.state["source"] = {"id": source["id"], "title": source["title"]}
+        self.state["items"], self.state["overrides"] = [], {}
+        self.persist()
+        await self.say(f"Source: {source['title']}\nUse /scan 1000, /scan all, or /scan START-DATE END-DATE. No individual file selection needed.")
+
+    async def direct_source(self, argument):
+        """Resolve a user-supplied Telegram reference, never automatically join."""
+        reference = argument.strip()
+        if not reference:
+            raise ValueError("Use /source @groupusername, /source https://t.me/groupname, or /source a private invite link to a group you already belong to.")
+        invite = None
+        if re.fullmatch(r"-?[0-9]+", reference):
+            target = int(reference)
+        elif re.fullmatch(r"@[A-Za-z0-9_]+", reference):
+            target = reference
+        else:
+            if reference.startswith(("t.me/", "telegram.me/")):
+                reference = "https://" + reference
+            parsed = urlparse(reference)
+            if parsed.scheme != "https" or parsed.netloc.lower() not in ("t.me", "telegram.me"):
+                raise ValueError("Use an @username, Telegram group link, or known numeric group ID. Other websites are not supported.")
+            parts = [part for part in parsed.path.split("/") if part]
+            if parts and parts[0].startswith("+"):
+                invite = parts[0][1:]
+            elif len(parts) == 2 and parts[0] == "joinchat":
+                invite = parts[1]
+            elif len(parts) >= 2 and parts[0] == "c" and parts[1].isdigit():
+                # Private message links resolve only with an already cached peer.
+                target = int("-100" + parts[1])
+            elif parts and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", parts[0]):
+                target = "@" + parts[0]
+            else:
+                raise ValueError("Unrecognized Telegram group link. Use its @username or invite link.")
+        if invite is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", invite):
+                raise ValueError("Invalid Telegram invite link.")
+            result = await self.user(functions.messages.CheckChatInviteRequest(invite))
+            if not isinstance(result, types.ChatInviteAlready):
+                raise ValueError("Telegram did not confirm membership through this invite. Join the group yourself with the signed-in account first, or try its current invite link. The bot does not automatically join groups.")
+            entity = result.chat
+            # Store the returned access hash in Telethon's persistent entity cache.
+            self.user.session.process_entities(result)
+        else:
+            try:
+                entity = await self.user.get_entity(target)
+            except ValueError:
+                raise ValueError("This account could not resolve that group. Run /sources to refresh its chat cache, then try the group's @username or a current invite link. Private message links and numeric IDs need a cached peer.")
+        if not isinstance(entity, (types.Chat, types.Channel)):
+            raise ValueError("That reference is not a group or channel.")
+        if getattr(entity, "left", False) or getattr(entity, "kicked", False):
+            raise ValueError("The signed-in account is not a member of that group/channel. Check /account and join using Telegram first.")
+        await self.select_source({"id": utils.get_peer_id(entity), "title": entity.title,
+                                  "protected": bool(getattr(entity, "noforwards", False))})
 
     async def source_page(self, page):
         if not self.sources:
-            return await self.say("No matching accessible groups/channels found. Protected-content sources are excluded. Try /sources or /sources part of name.")
+            return await self.say("No matching groups/channels found in the main or archived lists. Try /sources without a filter, check /account, or use /source GROUP_LINK.")
         page = max(0, min(page, (len(self.sources)-1)//8))
-        buttons = [[Button.inline(s["title"][:55], f"src:{s['id']}".encode())]
+        buttons = [[Button.inline((("[Protected] " if s.get("protected") else "") + s["title"])[:55], f"src:{s['id']}".encode())]
                    for s in self.sources[page*8:(page+1)*8]]
         nav = []
         if page:
@@ -148,7 +219,7 @@ class BatchBot:
             nav.append(Button.inline("Next →", f"page:{page+1}".encode()))
         if nav:
             buttons.append(nav)
-        await self.say(f"Choose a source · page {page+1}/{(len(self.sources)+7)//8}\nYou can filter with /sources part of name.", buttons=buttons)
+        await self.say(f"Found {len(self.sources)} group(s)/channel(s) in main + archive · page {page+1}/{(len(self.sources)+7)//8}\nSearch title or username: /sources search text\nMissing one? /source GROUP_LINK · Verify login: /account\n[Protected] entries are visible but cannot be exported.", buttons=buttons)
 
     async def source_entity(self):
         source = self.state["source"]
@@ -366,6 +437,11 @@ class BatchBot:
         try:
             if cmd in ("/start", "/help"):
                 return await self.say(HELP)
+            if cmd == "/account":
+                me = await self.user.get_me()
+                name = " ".join(value for value in (getattr(me, "first_name", ""), getattr(me, "last_name", "")) if value) or "Unnamed account"
+                username = "@" + me.username if getattr(me, "username", None) else "No username"
+                return await self.say(f"Signed-in personal account: {name}\n{username}\nUser ID: {me.id}\nOnly groups available to this account can be used. Phone number is not displayed.")
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
                 return await self.say(f"{self.phase}\nSource: {source}\nBatch: {len(self.state['items'])} files\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
@@ -380,6 +456,8 @@ class BatchBot:
                 return await self.say("An operation is running. Use /status or /cancel first.")
             if cmd == "/sources":
                 self.launch(self.load_sources(args))
+            elif cmd == "/source":
+                self.launch(self.direct_source(args))
             elif cmd == "/scan":
                 self.launch(self.scan(args))
             elif cmd == "/pattern":
@@ -455,10 +533,7 @@ class BatchBot:
                 source = next((s for s in self.sources if str(s["id"]) == data.split(":")[1]), None)
                 if source is None:
                     return await self.say("Source menu expired. Use /sources again.")
-                self.state["source"] = source
-                self.state["items"], self.state["overrides"] = [], {}
-                self.persist()
-                await self.say(f"Source: {source['title']}\nUse /scan 1000, /scan all, or /scan START-DATE END-DATE. No individual file selection needed.")
+                await self.select_source(source)
             elif data.startswith("run:"):
                 if int(data.split(":")[1]) != self.state["revision"]:
                     return await self.say("Batch changed. Use /save for a fresh confirmation.")

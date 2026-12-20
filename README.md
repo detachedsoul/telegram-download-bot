@@ -9,6 +9,8 @@ A private Telegram bot controlled from **Telegram Web or the Telegram iPhone app
 ## Features
 
 - Choose a group/channel once; collect all file/media messages in a history window.
+- Explicit main + archived chat discovery, title/username search, and direct selection by Telegram link.
+- `/account` identifies the personal account being used, without exposing its phone number.
 - Scan the latest N messages, a date range, or history up to a configurable safety cap.
 - Bulk filename patterns, numbering, text replacement, and individual overrides.
 - Preview before downloading; export a complete CSV plan.
@@ -91,11 +93,28 @@ Open **your bot's username**, tap **Start**, and send:
 /sources
 ```
 
+The list explicitly checks main and archived chats, removes duplicates, and displays eight entries per page. Use **Next →** to browse. Protected groups are labeled instead of hidden, but cannot be exported.
+
 Tap the group you want. To filter a long source list:
 
 ```text
 /sources course
 ```
+
+If a group is missing, first verify the signed-in account:
+
+```text
+/account
+```
+
+Then select the group directly:
+
+```text
+/source @groupusername
+/source https://t.me/groupusername
+```
+
+For a private group, `/source` also accepts its current `https://t.me/+...` or `https://t.me/joinchat/...` invite link **if Telegram confirms this account is already a member**. The bot checks the invite but never joins automatically. Paste private links only into your own owner-only bot chat, never into public support requests. Revoked/expired invite links may not work even for existing members. Private message links (`t.me/c/.../...`) and numeric chat IDs depend on a cached peer; run `/sources` first.
 
 Collect a batch without selecting individual files:
 
@@ -200,7 +219,9 @@ All documents are sent automatically. Large output sets can take time due to Tel
 
 | Command | Purpose |
 |---|---|
-| `/sources [search text]` | Choose an accessible source |
+| `/sources [search text]` | List main + archived groups; search title or username |
+| `/source GROUP_LINK` | Select directly by username or group/invite link |
+| `/account` | Identify the signed-in personal account |
 | `/scan [N\|all\|START END]` | Collect all files in a history window |
 | `/pattern PATTERN` | Apply a bulk naming template |
 | `/preview [page\|full]` | Preview names or export CSV |
@@ -220,7 +241,7 @@ All documents are sent automatically. Large output sets can take time due to Tel
 - This uses Telegram's MTProto API through Telethon for the account and bot, not a public HTTP Bot API download endpoint. Live transfer limits must still be verified with your own account and bot.
 - Downloading and sending consumes **server bandwidth** in both directions, then device bandwidth when you save the result. ZIP output temporarily requires roughly twice the reported batch size in free disk space, plus margin.
 - Telegram may request flood-wait pauses. Short waits are handled by Telethon; longer waits are reported. Do not repeatedly retry or create parallel workers to evade limits.
-- Protected-content groups/channels are excluded; the bot does not bypass content protections, memberships, or deleted/unavailable messages. Only save content you are authorized to save.
+- Protected-content groups/channels are labeled but cannot be selected for export; the bot does not bypass content protections, memberships, or deleted/unavailable messages. Only save content you are authorized to save.
 - Source access is rechecked before downloads. If an item becomes unavailable or fails its size check, delivery stops rather than silently omitting it. This is not a continuous mirror or a backup guarantee.
 - The bot does not track which Telegram files you downloaded on another device. Repeating `/save` downloads and sends the full current batch again. Automatic resume/deduplication between runs is not implemented.
 - One active operation and one source per batch. No scheduler, permanent auto-watch, link downloader, or public multi-user access is included.
@@ -235,7 +256,7 @@ All documents are sent automatically. Large output sets can take time due to Tel
 On an always-on trusted computer or VPS. Neither Telegram Web nor the iPhone app can host this Python service by itself. You only need the phone/browser for bot controls after setup. No hosted service or account has been provisioned by this code package.
 
 **My group is missing.**  
-Use the same account that belongs to it, try `/sources` without a search, and ensure it is a group/channel. Content-protected sources are deliberately excluded.
+Run `/account` and confirm it is the account that belongs to the group. Run `/sources` without a filter and browse its pages, or search by title/username. If still missing, use `/source` with its username or a current private invite link. Protected sources are now shown with a label but remain non-exportable. Listing is a best-effort view of what Telegram returns, not proof of all memberships.
 
 **`Account not authorized`.**  
 Run the login command in the same environment and data directory as the bot. Docker and local installs use different data locations by default.
@@ -259,7 +280,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q app tests
 ```
 
-The test suite covers filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
+The 44-test suite covers main/archive discovery, deduplication, username search, account identification, direct link selection, membership/protection checks, no-auto-join behavior, filename formatting and safety, collision handling, owner-only commands, individual/bulk rename, replacement, CSV preview, state persistence, size limits, protected-source rejection, separate-file delivery, ZIP partitioning, and a complete mocked download → ZIP → send workflow.
 
 **Verification scope:** automated local tests use mocked Telegram transfers. No live account sign-in, real group scan, real Telegram upload, Docker build, or iPhone UI test is claimed. Test with a small non-sensitive group and a few files before a large batch.
 

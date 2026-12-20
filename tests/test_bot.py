@@ -168,6 +168,95 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.app.deliver()
         self.assertEqual(outputs, ['File_1', 'File_2'])
 
+    async def test_sources_scan_both_folders_and_deduplicate(self):
+        calls = []
+        def dialog(id, title, protected=False, username=None):
+            return SimpleNamespace(id=id, name=title, is_group=True, is_channel=False,
+                entity=SimpleNamespace(noforwards=protected, username=username))
+        async def dialogs(**kwargs):
+            calls.append(kwargs)
+            for d in ([dialog(-1, 'Main group'), dialog(-2, 'Overlap')]
+                      if kwargs['folder'] == 0 else [dialog(-2, 'Overlap'), dialog(-3, 'Archived group')]):
+                yield d
+        self.app.user.iter_dialogs = dialogs
+        await self.app.load_sources('')
+        self.assertEqual({d['id'] for d in self.app.sources}, {-1, -2, -3})
+        self.assertEqual([c['folder'] for c in calls], [0, 1])
+        self.assertTrue(all(c['limit'] is None for c in calls))
+
+    async def test_protected_sources_are_visible_but_not_selectable(self):
+        async def dialogs(**kwargs):
+            if kwargs['folder'] == 0:
+                yield SimpleNamespace(id=-1, name='Protected group', is_group=True, is_channel=False,
+                    entity=SimpleNamespace(noforwards=True, username=None))
+        self.app.user.iter_dialogs = dialogs
+        await self.app.load_sources('')
+        self.assertEqual(len(self.app.sources), 1)
+        with self.assertRaisesRegex(ValueError, 'content-protected'):
+            await self.app.select_source(self.app.sources[0])
+
+    async def test_sources_can_search_username(self):
+        async def dialogs(**kwargs):
+            if kwargs['folder'] == 0:
+                yield SimpleNamespace(id=-1, name='Unrelated title', is_group=True, is_channel=False,
+                    entity=SimpleNamespace(noforwards=False, username='SpecialGroup'))
+        self.app.user.iter_dialogs = dialogs
+        await self.app.load_sources('@special')
+        self.assertEqual(len(self.app.sources), 1)
+
+    def chat(self, **kwargs):
+        from telethon import types
+        return types.Channel(id=123, title='Selected group', photo=types.ChatPhotoEmpty(), date=None,
+                             megagroup=True, access_hash=987, **kwargs)
+
+    async def test_direct_public_source(self):
+        self.app.user.get_entity.return_value = self.chat()
+        await self.app.direct_source('https://t.me/GroupName/123')
+        self.app.user.get_entity.assert_awaited_once_with('@GroupName')
+        self.assertEqual(self.app.state['source']['id'], -1000000000123)
+        self.assertEqual(self.app.state['items'], [])
+
+    async def test_direct_private_invite_for_existing_member(self):
+        from telethon import types, functions
+        client = AsyncMock(return_value=types.ChatInviteAlready(self.chat()))
+        client.session = self.original_user.session
+        self.app.user = client
+        await self.app.direct_source('https://t.me/+example_invite')
+        self.assertIsInstance(client.call_args.args[0], functions.messages.CheckChatInviteRequest)
+        self.assertEqual(client.await_count, 1)  # check only, never join
+        self.assertEqual(self.app.state['source']['title'], 'Selected group')
+
+    async def test_direct_invite_never_automatically_joins(self):
+        client = AsyncMock(return_value=SimpleNamespace(title='Not joined'))
+        self.app.user = client
+        with self.assertRaisesRegex(ValueError, 'does not automatically join'):
+            await self.app.direct_source('https://t.me/+example_invite')
+        self.assertEqual(client.await_count, 1)
+
+    async def test_direct_source_rejects_non_telegram_urls(self):
+        with self.assertRaisesRegex(ValueError, 'Other websites'):
+            await self.app.direct_source('https://example.org/mygroup')
+        self.app.user.get_entity.assert_not_awaited()
+
+    async def test_direct_source_rejects_non_member(self):
+        self.app.user.get_entity.return_value = self.chat(left=True)
+        with self.assertRaisesRegex(ValueError, 'not a member'):
+            await self.app.direct_source('@groupname')
+
+    async def test_direct_source_preserves_protection_checks(self):
+        self.app.user.get_entity.return_value = self.chat(noforwards=True)
+        with self.assertRaisesRegex(ValueError, 'content-protected'):
+            await self.app.direct_source('@groupname')
+
+    async def test_account_command_identifies_account_without_phone(self):
+        self.app.user.get_me = AsyncMock(return_value=SimpleNamespace(id=12345, first_name='Test',
+            last_name='Owner', username='testowner', phone='DO_NOT_DISPLAY'))
+        await self.app.command(self.event('/account'))
+        text = self.app.bot.send_message.call_args.args[1]
+        self.assertIn('Test Owner', text)
+        self.assertIn('@testowner', text)
+        self.assertNotIn('DO_NOT_DISPLAY', text)
+
     async def test_csv_preview(self):
         await self.app.preview('full')
         data = self.app.bot.send_file.call_args.args[1]
