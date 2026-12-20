@@ -1,6 +1,7 @@
-"""Bounded-buffer ZIP (STORE) generation and Telegram upload; no disk spooling.
+"""Bounded-buffer ZIP (STORE) generation and Telegram upload helpers.
 
-ZIP data descriptors allow CRCs to be written after file data. Sizes are known
+The ZIP iterator never writes to disk itself; callers choose its sink (HTTP stream,
+Telegram upload, or opt-in laptop-mode file writer). ZIP data descriptors allow CRCs to be written after file data. Sizes are known
 from Telegram metadata, so the final archive size and upload part count are
 computed before transfer. Classic ZIP limits are enforced before any I/O.
 """

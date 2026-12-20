@@ -31,9 +31,10 @@ backup responsibility of this source repository; keep it privately on the host.
 | `v1.7` | `1f9426a` | Persistent reusable ZIP snapshots, file ranges/selections, prefix and literal space edits. |
 | `v1.8` | `9d55d65` | HTTP byte-range resume, stable ZIP validators, CRC checkpoints, Chrome-first guidance. |
 
-All tags refer to reconstructed runtime snapshots. The `main` branch also contains
-later commits adding publication safeguards, CI, and documentation. This is why
-`main` can be ahead of `v1.8` without changing the runtime release number.
+Tags `v1.0`–`v1.8` refer to reconstructed runtime snapshots. The `main` branch also
+contains later commits adding publication safeguards, CI, and documentation. Tags
+after `v1.8` (starting with `v1.9`) are normal commits created during development,
+not reconstructed snapshots and not backdated.
 
 ## Publication preparation after v1.8
 
@@ -44,3 +45,30 @@ later commits adding publication safeguards, CI, and documentation. This is why
 
 Local test success is not a live Telegram/Chrome interoperability or security audit.
 The GitHub Actions configuration has not executed remotely in this session.
+
+## v1.9 — opt-in laptop/host disk saving (normal release commit)
+
+Released via annotated tag `v1.9`, pointing to the `v1.9` release commit on `main`'s
+history after PR merge. Changes relative to the `v1.8` runtime release:
+
+- New explicit `/delivery laptop` mode that saves one ZIP (`/zip on`) or separate
+  planned-name files including empty files (`/zip off`) into a folder on the machine
+  running `app.bot` (`LOCAL_DOWNLOAD_DIR`, default `./downloads`, or `/savedir PATH`).
+  Default delivery remains `/delivery wifi` (no local media/ZIP files written).
+- Safety rules for laptop mode: destination must be a specific folder outside
+  `DATA_DIR`; free-space preflight on that drive; streaming via hidden `.part` files
+  renamed only after exact byte-count checks; never overwrites existing files (` (2)`,
+  ` (3)` collision suffixes); unfinished `.part` files removed on error/cancel; source
+  `media_key`/size and `noforwards` checks kept; receipts only after finalizing (all
+  items for one ZIP, or per file for separate files); saved downloads are never deleted
+  by `/clear`, `/purgetemp`, `/revokelinks`, or `KEEP_HOURS` cleanup.
+- Docker: `Dockerfile` pre-creates writable `/app/downloads` for the unprivileged `bot`
+  user and `compose.yaml` mounts named volume `telegram-downloads` there; `docker compose cp`
+  instructions for copying files to the host laptop. `README.md` adds a delivery-modes
+  reference and a dated guide to free hosting options and owner-only/sharing limits.
+- README cleanup merged from PR #6 (removal of the GitHub publication and Read this
+  first sections) is also included in the `v1.9` source.
+- Added 18 laptop-mode tests and two extra repository-safety blocked-path cases:
+  **200 local tests** pass (194 runtime plus 6 repository-safety tests), plus
+  `compileall` and `scripts/check_no_secrets.py --history`. Live Telegram transfers,
+  Docker volume builds, and public cloud hosting were not exercised live here.

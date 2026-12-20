@@ -19,6 +19,7 @@ class Config:
     lan_base_url: str = ""
     lan_link_minutes: int = 0
     lan_max_zip_bytes: int = 3900 * 1024**2
+    local_download_dir: Path | None = None
 
     @classmethod
     def load(cls, require_bot=True):
@@ -41,7 +42,8 @@ class Config:
                    int(os.getenv("KEEP_HOURS", "24")),
                    os.getenv("LAN_HOST", "0.0.0.0"), int(os.getenv("LAN_PORT", "8765")),
                    os.getenv("LAN_BASE_URL", "").strip(), int(os.getenv("LAN_LINK_MINUTES", "0")),
-                   int(os.getenv("LAN_MAX_ZIP_MB", "3900")) * 1024**2)
+                   int(os.getenv("LAN_MAX_ZIP_MB", "3900")) * 1024**2,
+                   Path(os.getenv("LOCAL_DOWNLOAD_DIR", "./downloads").strip() or "./downloads").expanduser().resolve())
         if min(config.max_batch_bytes, config.max_file_bytes, config.max_files, config.max_scan_messages, config.keep_hours) <= 0:
             raise SystemExit("All safety limits and KEEP_HOURS must be positive integers.")
         if not 1 <= config.lan_port <= 65535 or (config.lan_link_minutes < 0 or config.lan_max_zip_bytes <= 0):

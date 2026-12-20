@@ -1,4 +1,4 @@
-"""Durable delivery receipts. A downloaded-but-unsent file is NOT complete."""
+"""Durable delivery receipts. Partial streams or unfinalized .part files are NOT complete."""
 from __future__ import annotations
 import hashlib
 import json

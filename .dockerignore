@@ -4,6 +4,8 @@
 .venv
 venv
 data
+downloads
+*.part
 *.session*
 *.sqlite*
 *.db

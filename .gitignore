@@ -35,6 +35,8 @@ test-results*.txt
 
 # Downloaded media, exported repository bundles, and release packages
 /batches/
+/downloads/
+*.part
 *.bundle
 *.zip
 
