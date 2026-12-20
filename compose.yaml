@@ -1,0 +1,11 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - telegram-data:/app/data
+    restart: unless-stopped
+volumes:
+  telegram-data:

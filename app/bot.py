@@ -1,0 +1,527 @@
+"""Owner-only Telegram UI + account-backed downloads. No public HTTP server."""
+from __future__ import annotations
+import asyncio
+import csv
+import io
+import json
+import logging
+import os
+import shutil
+import time
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from telethon import Button, TelegramClient, events, errors
+from .config import Config
+from .core import DEFAULT_PATTERN, Item, build_plan, message_item, safe_name, validate_pattern
+
+log = logging.getLogger("batchbot")
+HELP = """Your private Telegram batch desk
+
+1. /sources — choose a group/channel you can access
+2. /scan 1000 — collect all file messages in its latest 1,000 messages
+   /scan all — scan history, up to the configured safety cap
+   /scan 2026-12-01 2026-12-11 — inclusive UTC date range
+3. /pattern {chat}_{n:03d}_{stem}{ext}
+4. /preview — see planned names; /preview full exports the entire list
+5. /zip on — ZIP output; /zip off sends separate files
+6. /save — review and confirm the whole batch
+
+Individual changes (number comes from /preview):
+/rename 3 New filename.pdf
+/resetname 3
+/replace old text | new text — replace text in every planned name
+
+/status · /cancel · /clear · /help
+
+Fields: {n:03d}, {stem}, {ext}, {date}, {chat}, {id}.
+{ext} includes the dot. Keep it to preserve extensions.
+No need to select each file. Scans read Telegram history, not your device's Downloads folder. Only files your account can access are supported. Protected-content sources are not supported. New scans replace the current batch. No automatic deletion or renaming of source messages occurs."""
+
+
+def human(size):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.1f} {unit}"
+        size /= 1024
+
+
+class BatchBot:
+    def __init__(self, config):
+        self.cfg = config
+        self.user = TelegramClient(str(config.data / "account"), config.api_id, config.api_hash,
+                                   flood_sleep_threshold=60)
+        self.bot = TelegramClient(str(config.data / "bot"), config.api_id, config.api_hash,
+                                  flood_sleep_threshold=60)
+        self.state_path = config.data / "state.json"
+        self.state = {"source": None, "items": [], "pattern": DEFAULT_PATTERN,
+                      "overrides": {}, "zip": True, "revision": 0}
+        if self.state_path.exists():
+            self.state.update(json.loads(self.state_path.read_text(encoding="utf-8")))
+        self.sources = []
+        self.ui_lock = asyncio.Lock()
+        self.task = None
+        self.phase = "Idle"
+        self.owner = None
+        self.last_progress = 0.0
+        self.progress_message = None
+        self.work_root = config.data / "batches"
+        self.work_root.mkdir(exist_ok=True, mode=0o700)
+
+    def persist(self):
+        self.state["revision"] += 1
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
+        tmp.chmod(0o600)
+        tmp.replace(self.state_path)
+
+    def items(self):
+        return [Item(**item) for item in self.state["items"]]
+
+    def plan(self):
+        return build_plan(self.items(), self.state["pattern"],
+                          (self.state["source"] or {}).get("title", "files"), self.state["overrides"])
+
+    async def say(self, text, **kwargs):
+        return await self.bot.send_message(self.owner, text, parse_mode=None, **kwargs)
+
+    def busy(self):
+        return self.task is not None and not self.task.done()
+
+    def launch(self, coroutine):
+        self.task = asyncio.create_task(self.run_job(coroutine))
+
+    async def run_job(self, coroutine):
+        self.progress_message = None
+        self.last_progress = 0.0
+        try:
+            await coroutine
+        except asyncio.CancelledError:
+            await self.say("Cancelled. Previously delivered files remain in this chat. Use /save to retry the batch.")
+        except errors.FloodWaitError as exc:
+            await self.say(f"Telegram requested a {exc.seconds}-second pause. Try again later; do not repeatedly retry.")
+        except Exception as exc:
+            # Do not log credentials, message content, paths, or Telegram API request objects.
+            log.warning("Job failed: %s", type(exc).__name__)
+            if isinstance(exc, ValueError):
+                await self.say(str(exc))
+            else:
+                await self.say(f"Operation failed ({type(exc).__name__}). Check access, disk space, and connection, then retry. No source files were changed.")
+        finally:
+            self.phase = "Idle"
+
+    async def progress(self, text, force=False):
+        self.phase = text
+        now = time.monotonic()
+        # Reuse one status message; /status always shows the latest exact phase.
+        # Even forced stage changes are throttled to avoid Telegram edit limits.
+        if self.progress_message is None:
+            self.progress_message = await self.say(text)
+            self.last_progress = now
+        elif now - self.last_progress > 5:
+            self.last_progress = now
+            try:
+                await self.progress_message.edit(text, parse_mode=None)
+            except errors.MessageNotModifiedError:
+                pass
+
+    async def load_sources(self, query):
+        self.phase = "Loading accessible groups and channels"
+        self.sources = []
+        async for dialog in self.user.iter_dialogs():
+            if (dialog.is_group or dialog.is_channel) and query.casefold() in (dialog.name or "").casefold():
+                if not getattr(dialog.entity, "noforwards", False):
+                    self.sources.append({"id": dialog.id, "title": dialog.name or str(dialog.id)})
+        await self.source_page(0)
+
+    async def source_page(self, page):
+        if not self.sources:
+            return await self.say("No matching accessible groups/channels found. Protected-content sources are excluded. Try /sources or /sources part of name.")
+        page = max(0, min(page, (len(self.sources)-1)//8))
+        buttons = [[Button.inline(s["title"][:55], f"src:{s['id']}".encode())]
+                   for s in self.sources[page*8:(page+1)*8]]
+        nav = []
+        if page:
+            nav.append(Button.inline("← Previous", f"page:{page-1}".encode()))
+        if (page+1)*8 < len(self.sources):
+            nav.append(Button.inline("Next →", f"page:{page+1}".encode()))
+        if nav:
+            buttons.append(nav)
+        await self.say(f"Choose a source · page {page+1}/{(len(self.sources)+7)//8}\nYou can filter with /sources part of name.", buttons=buttons)
+
+    async def source_entity(self):
+        source = self.state["source"]
+        if not source:
+            raise ValueError("Choose a source with /sources first.")
+        entity = await self.user.get_entity(source["id"])
+        if getattr(entity, "noforwards", False):
+            raise ValueError("This source protects its content. This bot does not export protected content.")
+        return entity
+
+    async def scan(self, args):
+        entity = await self.source_entity()
+        parts = args.split()
+        start = end = None
+        if not parts:
+            limit = min(1000, self.cfg.max_scan_messages)
+        elif parts == ["all"]:
+            limit = self.cfg.max_scan_messages
+        elif len(parts) == 1 and parts[0].isdigit() and int(parts[0]) > 0:
+            limit = min(int(parts[0]), self.cfg.max_scan_messages)
+        elif len(parts) == 2:
+            try:
+                start = datetime.strptime(parts[0], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                end = datetime.strptime(parts[1], "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1)
+                if start >= end:
+                    raise ValueError()
+            except ValueError:
+                raise ValueError("Use /scan YYYY-MM-DD YYYY-MM-DD, earliest date first (inclusive, UTC).")
+            limit = self.cfg.max_scan_messages
+        else:
+            raise ValueError("Use /scan 1000, /scan all, or /scan YYYY-MM-DD YYYY-MM-DD.")
+        await self.progress("Scanning history. Every downloadable media/file message in the range is included; no individual selection is needed.", True)
+        found, seen, reached_start, file_cap = [], 0, False, False
+        async for message in self.user.iter_messages(entity, limit=limit, offset_date=end):
+            seen += 1
+            if start and message.date < start:
+                reached_start = True
+                break
+            item = message_item(message)
+            if item:
+                # Do not silently omit a candidate once the file cap is reached.
+                if len(found) >= self.cfg.max_files:
+                    file_cap = True
+                    break
+                found.append(item)
+            if seen % 250 == 0:
+                await self.progress(f"Scanned {seen:,} messages · found {len(found):,} files")
+        found.sort(key=lambda x: x.message_id)
+        self.state["items"] = [item.to_dict() for item in found]
+        self.state["overrides"] = {}
+        self.persist()
+        total = sum(item.size for item in found)
+        warning = ""
+        if file_cap:
+            warning = f"\nFILE LIMIT REACHED ({self.cfg.max_files:,}). This batch is incomplete; use a narrower date range."
+        elif seen >= limit and not reached_start:
+            warning = f"\nStopped at the {limit:,}-message scan limit. Older messages may exist; use a date range to scan a different window."
+        await self.say(f"Collected {len(found):,} files · {human(total)} reported size.\nOrder: oldest first. Pattern: {self.state['pattern']}{warning}\nUse /preview, /pattern, /zip on, then /save.")
+
+    async def preview(self, argument):
+        items = self.items()
+        names = self.plan()
+        if not items:
+            return await self.say("No batch yet. Choose /sources, then /scan.")
+        if argument == "full":
+            stream = io.StringIO(newline="")
+            writer = csv.writer(stream)
+            writer.writerow(["number", "message_id", "original", "output", "bytes", "date_utc"])
+            def cell(value):
+                # Prevent spreadsheet formula execution in previews.
+                return "'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
+            for n, (item, name) in enumerate(zip(items, names), 1):
+                writer.writerow([n, item.message_id, cell(item.original), cell(name), item.size, item.date])
+            data = io.BytesIO(stream.getvalue().encode("utf-8-sig"))
+            data.name = "rename-preview.csv"
+            await self.bot.send_file(self.owner, data, caption="Complete rename preview. No source files are modified.", force_document=True)
+            return
+        try:
+            page = max(1, int(argument or "1"))
+        except ValueError:
+            raise ValueError("Use /preview, /preview 2, or /preview full.")
+        page = min(page, (len(items)+9)//10)
+        lines = [f"Preview · page {page}/{(len(items)+9)//10} · {len(items)} files"]
+        for idx in range((page-1)*10, min(page*10, len(items))):
+            lines.append(f"\n{idx+1}. {items[idx].original[:80]}\n→ {names[idx][:110]}")
+        lines.append("\n/preview full exports all names. /rename NUMBER newname.ext changes one item.")
+        await self.say("\n".join(lines))
+
+    def preflight(self):
+        items = self.items()
+        if not items:
+            raise ValueError("No files in the batch. Use /scan first.")
+        total = sum(i.size for i in items)
+        if total > self.cfg.max_batch_bytes:
+            raise ValueError(f"Batch is {human(total)}, above MAX_BATCH_MB ({human(self.cfg.max_batch_bytes)}). Scan a smaller range or change your configuration.")
+        for n, item in enumerate(items, 1):
+            if item.size > self.cfg.max_file_bytes:
+                raise ValueError(f"Item {n} exceeds MAX_FILE_MB ({human(self.cfg.max_file_bytes)}). Narrow the batch or adjust the limit only if Telegram supports it. No files were downloaded.")
+        needed = total * (2 if self.state["zip"] else 1) + 256*1024**2
+        if shutil.disk_usage(self.work_root).free < needed:
+            raise ValueError(f"Not enough disk space. Need approximately {human(needed)} free.")
+        self.plan()  # validate pattern before any downloads
+        return total
+
+    def cleanup_expired(self):
+        cutoff = time.time() - self.cfg.keep_hours*3600
+        for path in self.work_root.iterdir():
+            if path.is_dir() and path.stat().st_mtime < cutoff:
+                shutil.rmtree(path)
+
+    async def make_zips(self, files, folder):
+        # Independent standard ZIPs, partitioned between files (not split ZIP volumes).
+        # STORE is deliberate: media is usually compressed already, and this bounds size.
+        packs, current, weight = [], [], 22
+        for path in files:
+            estimated = path.stat().st_size + 2*len(path.name.encode("utf-8")) + 256
+            if estimated + 22 > self.cfg.max_file_bytes:
+                raise ValueError(f"{path.name} leaves no ZIP-header room under MAX_FILE_MB. Use /zip off or a smaller file range.")
+            if current and weight+estimated > self.cfg.max_file_bytes:
+                packs.append(current)
+                current, weight = [], 22
+            current.append(path)
+            weight += estimated
+        if current:
+            packs.append(current)
+        outputs = []
+        for index, pack in enumerate(packs, 1):
+            archive = folder / f"batch-{index:03d}-of-{len(packs):03d}.zip"
+            await self.progress(f"Creating ZIP {index}/{len(packs)}", True)
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as target:
+                for path in pack:
+                    with path.open("rb") as source, target.open(path.name, "w", force_zip64=True) as out:
+                        while True:
+                            chunk = source.read(1024*1024)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            await asyncio.sleep(0)
+            if archive.stat().st_size > self.cfg.max_file_bytes:
+                raise ValueError("ZIP exceeds configured upload limit. Lower the batch size or use /zip off.")
+            outputs.append(archive)
+        return outputs
+
+    async def deliver(self):
+        self.cleanup_expired()
+        self.preflight()
+        entity = await self.source_entity()
+        items, names = self.items(), self.plan()
+        import tempfile
+        folder = Path(tempfile.mkdtemp(prefix="batch-", dir=self.work_root))
+        folder.chmod(0o700)
+        download_dir = folder / "files"
+        download_dir.mkdir()
+        completed = False
+        sent = 0
+        try:
+            files, downloaded = [], 0
+            for n, (item, name) in enumerate(zip(items, names), 1):
+                await self.progress(f"Downloading {n}/{len(items)} · {name}", True)
+                message = await self.user.get_messages(entity, ids=item.message_id)
+                if not message or not message.file:
+                    raise ValueError(f"Source item {n} is no longer available. Batch stopped rather than silently omitting it. Re-scan to refresh.")
+                if getattr(message, "noforwards", False):
+                    raise ValueError("Protected-content message encountered. Export stopped.")
+                async def on_download(current, total):
+                    if current > self.cfg.max_file_bytes or downloaded+current > self.cfg.max_batch_bytes:
+                        raise ValueError("Actual download size exceeds a configured safety limit. Batch stopped.")
+                    await self.progress(f"Downloading {n}/{len(items)} · {human(current)} / {human(total)}")
+                path = download_dir / name
+                # Existing explicit paths prevent Telethon from appending an extension
+                # when the user's requested filename intentionally has none.
+                path.touch(exist_ok=False)
+                result = await self.user.download_media(message, file=str(path), progress_callback=on_download)
+                if not result or not path.exists():
+                    raise ValueError(f"Download failed for item {n}. No incomplete output will be sent.")
+                actual = path.stat().st_size
+                if item.size and actual != item.size:
+                    raise ValueError(f"Size check failed for item {n}. Re-scan and retry.")
+                if actual > self.cfg.max_file_bytes or downloaded+actual > self.cfg.max_batch_bytes:
+                    raise ValueError("Actual file size exceeds the configured limits.")
+                downloaded += actual
+                files.append(path)
+            outputs = await self.make_zips(files, folder) if self.state["zip"] else files
+            for n, path in enumerate(outputs, 1):
+                await self.progress(f"Sending {n}/{len(outputs)} · {path.name}", True)
+                async def on_upload(current, total):
+                    await self.progress(f"Sending {n}/{len(outputs)} · {human(current)} / {human(total)}")
+                await self.bot.send_file(self.owner, str(path), force_document=True,
+                                         caption=f"{n}/{len(outputs)} · {path.name}", parse_mode=None,
+                                         progress_callback=on_upload)
+                sent += 1
+            completed = True
+            await self.say(f"Done: {len(items)} files delivered as {len(outputs)} {'ZIP archive(s)' if self.state['zip'] else 'document(s)'}.\nDownload them here from Telegram Web or your iPhone. Source messages are unchanged. The batch plan is kept for reuse; /clear removes it.")
+        except BaseException:
+            if sent:
+                await self.say(f"Delivery stopped after {sent} outputs. Already sent outputs remain in this chat; retrying /save sends the entire batch again.")
+            raise
+        finally:
+            if completed:
+                shutil.rmtree(folder, ignore_errors=True)
+            else:
+                # Keep failed/cancelled downloads briefly for inspection, not automatic resume.
+                folder.touch(exist_ok=True)
+                await self.say(f"Incomplete local working files are retained for up to {self.cfg.keep_hours} hours, then removed by housekeeping. Retries start fresh. /clear deletes them now.")
+
+    async def command(self, event):
+        if not event.is_private or event.sender_id != self.owner:
+            return
+        text = event.raw_text.strip()
+        if not text.startswith("/"):
+            return await self.say("Use /help for commands.")
+        head, _, args = text.partition(" ")
+        cmd = head.split("@")[0].lower()
+        args = args.strip()
+        try:
+            if cmd in ("/start", "/help"):
+                return await self.say(HELP)
+            if cmd == "/status":
+                source = (self.state["source"] or {}).get("title", "Not chosen")
+                return await self.say(f"{self.phase}\nSource: {source}\nBatch: {len(self.state['items'])} files\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+            if cmd == "/cancel":
+                if self.busy():
+                    self.task.cancel()
+                    await self.say("Cancellation requested. Waiting for the current operation to stop.")
+                else:
+                    await self.say("No operation is running.")
+                return
+            if self.busy():
+                return await self.say("An operation is running. Use /status or /cancel first.")
+            if cmd == "/sources":
+                self.launch(self.load_sources(args))
+            elif cmd == "/scan":
+                self.launch(self.scan(args))
+            elif cmd == "/pattern":
+                validate_pattern(args)
+                self.state["pattern"] = args
+                self.state["overrides"] = {}
+                self.persist()
+                await self.say("Pattern updated for the whole batch. Individual overrides were reset.")
+                await self.preview("")
+            elif cmd in ("/rename", "/resetname"):
+                number, _, new_name = args.partition(" ")
+                if not number.isdigit() or not 1 <= int(number) <= len(self.state["items"]):
+                    raise ValueError("Use a valid item number from /preview.")
+                key = str(self.state["items"][int(number)-1]["message_id"])
+                if cmd == "/rename":
+                    if not new_name.strip():
+                        raise ValueError("Use /rename NUMBER New filename.ext (include the extension).")
+                    self.state["overrides"][key] = safe_name(new_name)
+                else:
+                    self.state["overrides"].pop(key, None)
+                self.persist()
+                await self.say(f"Item {number}: {self.plan()[int(number)-1]}")
+            elif cmd == "/replace":
+                old, separator, new = args.partition("|")
+                old, new = old.strip(), new.strip()
+                if not separator or not old:
+                    raise ValueError("Use /replace old text | new text. Replacement may be empty.")
+                names = self.plan()
+                if not names:
+                    raise ValueError("Use /scan first.")
+                self.state["overrides"] = {str(item.message_id): name.replace(old, new) for item, name in zip(self.items(), names)}
+                self.persist()
+                await self.preview("")
+            elif cmd == "/preview":
+                await self.preview(args)
+            elif cmd == "/zip":
+                if args.lower() not in ("on", "off"):
+                    raise ValueError("Use /zip on or /zip off.")
+                self.state["zip"] = args.lower() == "on"
+                self.persist()
+                await self.say(f"ZIP output is {args.lower()}. " + ("Large batches are partitioned into separate standard ZIP files when necessary." if self.state["zip"] else "Files will be sent individually, all automatically."))
+            elif cmd == "/save":
+                self.cleanup_expired()
+                total = self.preflight()
+                await self.say(f"Ready: {len(self.state['items'])} files · {human(total)}\nSource: {self.state['source']['title']}\nOutput: {'ZIP archive(s)' if self.state['zip'] else 'separate documents'}\nEvery file in the batch will be downloaded and sent to this private chat. This uses server disk and bandwidth. Only download content you have permission to save.",
+                               buttons=[[Button.inline("Download and send entire batch", f"run:{self.state['revision']}".encode())], [Button.inline("Not now", b"dismiss")]])
+            elif cmd == "/clear":
+                self.state["items"], self.state["overrides"] = [], {}
+                self.persist()
+                for path in self.work_root.iterdir():
+                    if path.is_dir():
+                        shutil.rmtree(path)
+                await self.say("Batch plan and local working files cleared. Source, pattern, and ZIP preference kept. Files already sent to Telegram are not deleted.")
+            else:
+                await self.say("Unknown command. Use /help.")
+        except ValueError as exc:
+            await self.say(str(exc))
+        except Exception as exc:
+            log.warning("Command failed: %s", type(exc).__name__)
+            await self.say(f"Command failed ({type(exc).__name__}). Try /help or check your configuration.")
+
+    async def callback(self, event):
+        if event.sender_id != self.owner or not event.is_private:
+            return await event.answer("Not authorized.", alert=True)
+        data = event.data.decode()
+        if self.busy():
+            return await event.answer("Operation running. Use /cancel first.", alert=True)
+        await event.answer()
+        try:
+            if data.startswith("page:"):
+                await self.source_page(int(data.split(":")[1]))
+            elif data.startswith("src:"):
+                source = next((s for s in self.sources if str(s["id"]) == data.split(":")[1]), None)
+                if source is None:
+                    return await self.say("Source menu expired. Use /sources again.")
+                self.state["source"] = source
+                self.state["items"], self.state["overrides"] = [], {}
+                self.persist()
+                await self.say(f"Source: {source['title']}\nUse /scan 1000, /scan all, or /scan START-DATE END-DATE. No individual file selection needed.")
+            elif data.startswith("run:"):
+                if int(data.split(":")[1]) != self.state["revision"]:
+                    return await self.say("Batch changed. Use /save for a fresh confirmation.")
+                self.preflight()
+                # Invalidate this confirmation, preventing double submissions/replays.
+                self.persist()
+                self.launch(self.deliver())
+            elif data == "dismiss":
+                # Also invalidate any previously issued confirmation.
+                self.persist()
+                await self.say("Not started. Use /save when ready.")
+        except ValueError as exc:
+            await self.say(str(exc))
+        except Exception as exc:
+            log.warning("Callback failed: %s", type(exc).__name__)
+            await self.say(f"Action failed ({type(exc).__name__}). Use /sources or /save to retry.")
+
+    async def handle_command(self, event):
+        async with self.ui_lock:
+            await self.command(event)
+
+    async def handle_callback(self, event):
+        async with self.ui_lock:
+            await self.callback(event)
+
+    async def housekeeping(self):
+        while True:
+            await asyncio.sleep(3600)
+            if not self.busy():
+                self.cleanup_expired()
+
+    async def run(self):
+        await self.user.connect()
+        if not await self.user.is_user_authorized():
+            raise SystemExit("Account not authorized. Run: python -m app.login")
+        me = await self.user.get_me()
+        if me.bot:
+            raise SystemExit("The account session must belong to your personal account, not a bot.")
+        self.owner = me.id
+        await self.bot.start(bot_token=self.cfg.bot_token)
+        self.bot.add_event_handler(self.handle_command, events.NewMessage(incoming=True))
+        self.bot.add_event_handler(self.handle_callback, events.CallbackQuery())
+        bot_me = await self.bot.get_me()
+        self.cleanup_expired()
+        print(f"Ready: @{bot_me.username}. Open the bot on Telegram Web or iPhone and tap Start.")
+        print(f"Owner-only mode: user ID {self.owner}. No HTTP ports are exposed.")
+        cleanup = asyncio.create_task(self.housekeeping())
+        try:
+            await self.bot.run_until_disconnected()
+        finally:
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+            if self.busy():
+                self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+            await self.user.disconnect()
+            await self.bot.disconnect()
+
+
+def main():
+    os.umask(0o077)
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    asyncio.run(BatchBot(Config.load()).run())
+
+if __name__ == "__main__":
+    main()
