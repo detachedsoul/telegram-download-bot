@@ -1,3 +1,5 @@
+> **Updating to v1.9?** Stop the bot first. Update the entire `app/` folder plus `README.md`/`SECURITY.md` (and `Dockerfile` and `compose.yaml` if you use Docker), run `pip install -r requirements.txt` in your `.venv`, and keep your existing `.env` and `data/` folder untouched (sessions, queue, names, links, checkpoints, and receipts are preserved). Default delivery stays **Wi-Fi** — disk saving happens only if you run `/delivery laptop`. Optional new `.env` key `LOCAL_DOWNLOAD_DIR=./downloads` (defaults to `./downloads` even if you do not add it) and bot command `/savedir PATH` choose where laptop-mode files are saved, outside `DATA_DIR`. In Docker, the updated `compose.yaml` adds named volume `telegram-downloads` at `/app/downloads` (recreate the container with `docker compose up -d --build`; `down` without `-v` keeps it). The notes below are the original v1.8 guide.
+
 # v1.8 — resumable Wi-Fi ZIP streaming, Chrome-first instructions
 
 ## What is new

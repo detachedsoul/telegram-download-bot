@@ -777,7 +777,7 @@ class BatchBot:
             if cmd == "/status":
                 source = (self.state["source"] or {}).get("title", "Not chosen")
                 storage = f"files saved to folder on this computer: {self.local_dir()}" if self.state["delivery"] == "laptop" else "bounded RAM streaming; small resume checkpoints, no saved media files"
-                return await self.say(f"{self.phase}\nWi-Fi ZIP HTTP resume: enabled (v1.8)\nStorage: {storage}\nDelivery: {self.state['delivery']}\nWi-Fi links waiting: {self.lan.waiting}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nSelected queue entries: {len(self.eligible_items())}\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
+                return await self.say(f"{self.phase}\nRelease: v1.9 · Wi-Fi ZIP HTTP resume enabled\nStorage: {storage}\nDelivery: {self.state['delivery']}\nWi-Fi links waiting: {self.lan.waiting}\nSkip completed: {'on' if self.state['skip_done'] else 'off'}\nSource: {source}\nQueue: {len(self.state['items'])} entries, {self.pending_count()} not yet completed\nSelected queue entries: {len(self.eligible_items())}\nFiles per download batch: {self.state['batch_size'] or 'all'}\nZIP: {'on' if self.state['zip'] else 'off'}\nPattern: {self.state['pattern']}\nOnly your account (ID {self.owner}) can control this bot.")
             if cmd == "/history":
                 source = self.state["source"]
                 total = self.ledger.count(self.owner)

@@ -1,4 +1,4 @@
-# Telegram Batch Desk · v1.8
+# Telegram Batch Desk · v1.9
 
 **Select files through your private Telegram bot. Receive one ZIP directly over local Wi-Fi, or opt in to saving a ZIP or separate files straight to the computer's disk.**
 
